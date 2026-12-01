@@ -35,8 +35,11 @@ pnpm package         # build:electron のあと electron-builder でインスト
 
 ```bash
 # 前回のタグ以降に main へ入った変更と、未マージの PR を確認する
+# docs/・.claude/・.agents/・.github/workflows/ 配下の変更は除外する（これらだけを変えた PR は出てこない）
 git fetch origin --tags
-git log v0.3.0..origin/main --first-parent --oneline
+git log v0.3.0..origin/main --first-parent --oneline -- . ':(exclude)docs' ':(exclude).claude' ':(exclude).agents' ':(exclude).github/workflows'
+# 一覧に出た PR のうち、除外対象以外で何が変わったかを見る（Release の説明の要約に使う）
+git diff --stat v0.3.0 origin/main -- . ':(exclude)docs' ':(exclude).claude' ':(exclude).agents' ':(exclude).github/workflows'
 gh pr list --state open
 
 # バージョンの更新が必要なら release ブランチで PR にする
@@ -58,7 +61,7 @@ gh release edit v0.3.1 --notes-file <説明のファイル>
 - `.github/workflows/release.yml` が `v*` タグの push で起動し、Windows 上で lint・型チェック・テスト → `build:electron` → `electron-builder --publish never` を実行して、`release/` 内の `*.exe`・`*.exe.blockmap`・`latest.yml` を GitHub Release に添付する。
 - 対象は Windows（NSIS インストーラ）のみ。macOS / Linux 向けは未対応。
 - 添付するファイル名は `Mindmap-Setup-<version>.exe`（`electron-builder.yml` の `win.artifactName`）。`latest.yml` / `.blockmap` は `electron-updater` の自動アップデートが使うので、必ず一緒に添付する。
-- Release の説明文は自動生成のままなので、必要なら `gh release edit <タグ> --notes ...` で変更点の要約に差し替える。
+- Release の説明文は自動生成（`--generate-notes`）のままだと、ドキュメントやワークフローだけの PR も含むすべての PR が並ぶ。`gh release edit <タグ> --notes-file ...` で、上の除外を適用した変更点の要約に差し替える。
 - タグ名と `package.json` の `version` は自動では連動しない。インストーラのファイル名は `version` で決まるので、タグを打つ前に揃えておく。
 
 ## CI（GitHub Actions）
