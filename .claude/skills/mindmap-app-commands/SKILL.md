@@ -35,11 +35,11 @@ pnpm package         # build:electron のあと electron-builder でインスト
 
 ```bash
 # 前回のタグ以降に main へ入った変更と、未マージの PR を確認する
-# docs/・.claude/・.agents/・.github/workflows/ 配下の変更は除外する（これらだけを変えた PR は出てこない）
+# docs/・.claude/・.agents/・.github/workflows/ 配下とルートの CLAUDE.md の変更は除外する（これらだけを変えた PR は出てこない）
 git fetch origin --tags
-git log v0.3.0..origin/main --first-parent --oneline -- . ':(exclude)docs' ':(exclude).claude' ':(exclude).agents' ':(exclude).github/workflows'
+git log v0.3.0..origin/main --first-parent --oneline -- . ':(exclude)docs' ':(exclude).claude' ':(exclude).agents' ':(exclude).github/workflows' ':(exclude)CLAUDE.md'
 # 一覧に出た PR のうち、除外対象以外で何が変わったかを見る（Release の説明の要約に使う）
-git diff --stat v0.3.0 origin/main -- . ':(exclude)docs' ':(exclude).claude' ':(exclude).agents' ':(exclude).github/workflows'
+git diff --stat v0.3.0 origin/main -- . ':(exclude)docs' ':(exclude).claude' ':(exclude).agents' ':(exclude).github/workflows' ':(exclude)CLAUDE.md'
 gh pr list --state open
 
 # バージョンの更新が必要なら release ブランチで PR にする
