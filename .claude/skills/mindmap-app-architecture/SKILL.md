@@ -39,7 +39,8 @@ src/
   index.css                CSS変数（ライト/ダーク）とリセット
   model/
     types.ts               MindMap / MindMapNode などのデータ型
-    mindmap.ts             ツリー操作の純粋関数（追加・削除・移動・並び替え・折りたたみなど）
+    mindmap.ts             ツリー操作の純粋関数（追加・削除・移動・並び替え・折りたたみ・コピー用の部分木の取り出しと貼り付け・複製など）
+    clipboard.ts           ノードをクリップボードに載せる・読む形式（アウトラインのテキスト、構造のデータを埋め込んだ HTML、読み込み時の検証）
     layout.ts              自動レイアウト計算（座標・接続線のパス・枝の色）
     search.ts              マップ内検索（一致するノードの列挙、ハイライト用のテキスト分割）
   storage/
@@ -84,6 +85,7 @@ src/
 - 実際のツリー変更は `src/model/mindmap.ts` の純粋関数に委譲する。変更がない場合は同じ参照を返す約束なので、reducer は参照比較で「変更なし」を判定して履歴に積まない。
 - 保存は行わない。`MindMapEditor` が `present` の変化を `useMapLibrary` の `reportChange` に通知する。
 - 選択中ノード・編集中テキスト・ズーム/パンなどの UI 状態は履歴に含めず、`MindMapEditor` のローカル state で持つ。
+- 貼り付け・複製は、新しいノードの ID を reducer の中で生成せず、呼び出し側（`MindMapEditor`）が `countTemplateNodes` / `countDuplicateNodes` で数えた分を `newId()` で作って `paste` / `duplicate` のアクションに渡す（reducer は StrictMode で二重に実行されるため純粋に保つ）。モデル側は `insertTemplates` / `duplicateNodes` が渡された ID を先頭から（親 → 子の深さ優先で）使い、ID が足りない・重複するときは何もしない。
 - 複数ノードの削除・付け替え・ルートの座標移動は、`removeMany` / `moveMany` / `moveRoots` の 1 アクションにまとめて Undo を 1 回分にする（モデル側は `removeNodes` / `moveNodesTo` / `moveRoots`）。
 
 ### マップの一覧と保存（`src/hooks/useMapLibrary.ts`）
@@ -152,6 +154,9 @@ src/
 - マップ内検索は `MindMapEditor` のローカル state（`SearchState`: 検索語・現在の位置・フォーカス用のキー）で持ち、履歴には含めない。一致するノードは `search.ts` の `findMatches` で毎回（`useMemo`）求め、`NodeView` / `TableContent` に検索語を渡して `HighlightedText` で一致部分を `mark.search-hit` にする。`mark` には padding を付けない（レイアウト計算上の幅とずれるため）。
 - 選択は `Selection`（`ids`: 選択中のノード全部、`anchor`: 基準のノード）のローカル state で持ち、履歴には含めない。`selectedIds` / `selected`（基準）は、消えたノードや折りたたみで隠れたノードを除いて毎回導出する（単一選択のときは従来どおり、ノードが消えたらルートを選択扱いにする）。`setSelectedId` は選択を 1 つ（または解除）に絞る関数で、`Ctrl`+クリック（macOS は `Cmd`+クリック）だけが `toggleSelection` で集合を増減する。折りたたみで隠れるノードは `toggleCollapse` のときに集合から外す（導出だけだと、展開したときに選択が復活するため）。
 - 複数ノードのドラッグは、押したノードが選択済みならその集合、そうでなければそのノード 1 つを `DragState.ids` に持つ。複数選択中の選択済みノードを押したときは選択を保ち、ドラッグせずに離したときだけ `collapseTo` のノード 1 つに絞る。ルートの座標移動の仮表示（`RootMoveVisual`）は絶対座標ではなく移動量（`dx` / `dy`）を持ち、`moveRoots` でレイアウトに反映する。削除・移動の対象は `removableNodeIds` / `movableNodeIds`（子孫を祖先にまとめ、メインのルートまたはルートを除く）で決める。
+- コピー・切り取り・貼り付けは、`window` の `copy` / `cut` / `paste` イベントで OS のクリップボードを使う（`event.clipboardData` に書く・読む）。編集中・セル編集中・入力欄の中・右クリックメニューの表示中は何もせず、ブラウザ標準の動作に任せる。Electron の「編集」メニューのロール（`cut` / `copy` / `paste`）も同じイベントを発火する。書き込むのは `text/plain`（アウトライン）と `text/html`（構造のデータの JSON を属性 `data-mindmap-nodes` に埋め込む）で、貼り付けは `parseClipboardHtml` で検証（バージョン・形・ノード数・深さ）してから使う。カスタム MIME 形式にしないのは、右クリックメニューからの貼り付け（`navigator.clipboard.read()`）でも読むため。メニューからのコピー・切り取りは `navigator.clipboard.write()`（`ClipboardItem`）で書く。
+- コピーするデータ（`NodeTemplate`）は ID・座標・側を持たない部分木で、`extractTemplates` が `topLevelNodeIds`（子孫は祖先にまとめる）で表示順に取り出す。貼り付けは `insertTemplates`（親は展開、ルート直下の側は `pickSide`）、複製は `duplicateNodes`（元のすぐ後ろの兄弟。フローティングノードは 40px ずらした別のフローティングノード）。貼り付け・複製の後は、新しく作った最上位のノードを複数選択にする。
+- 選択が無いときの案内は、既存のメッセージ表示（`showMessage`）を使う。
 - 検索結果へのジャンプ（`revealMatch`）は、選択・祖先の展開（`expandAncestors`、履歴に積む）・スクロールを同時に行う。スクロール先は、展開後のマップの `computeLayout` をその場で計算して求める（展開後のレイアウトを effect で待つと、effect 内の setState になり lint の `set-state-in-effect` に当たるため）。
 - `Ctrl+F` はキーボード処理の先頭で扱い、編集中や入力欄の中でも検索を開く。`Esc` は検索中なら検索を終え、そうでなければ選択を解除する。余白の pointerdown でも検索を終える。
 - テーブルのセル編集は `EditState` とは別の `CellEditState`（ノード ID・行・列・ドラフト）で持つ。セルのダブルクリックは既存のダブルクリック判定の中で `[data-row]` を見てセル編集に振り分ける。`Tab` で次のセルへ移ったあとに古い input の blur が届いても誤って確定しないよう、確定（`commitCellEdit`）はセル位置を照合してから行う。
@@ -170,6 +175,7 @@ src/
 - テストの書き方の方針:
   - 純粋関数（`model/`、`storage/xml.ts`）は入出力で検証する。「変更が無ければ同じ参照を返す」という約束も `toBe` で検証している。
   - hook は `renderHook` + `act`。`useMapLibrary` は `MapStorage` をメモリ実装のテストダブルに差し替えて検証する。デバウンス保存は実時間で待つ（`waitFor` の timeout を延長）。
+  - クリップボード: `fireEvent.copy` / `cut` / `paste` に `clipboardData`（`setData` / `getData` を持つ簡単なオブジェクト）を渡して検証する。右クリックメニューの非同期 API は `navigator.clipboard`（`write` / `read`）と `ClipboardItem`（jsdom には無い）をスタブする。
   - `MindMapEditor` は `MapLibrary` 型のモックを渡し、キーボード操作（Tab / Enter / Delete / Ctrl+S）とツールバー・一覧パネル・右クリックメニュー（`user.pointer({ keys: '[MouseRight]' })`）・セル編集の操作をユーザー視点で検証する。ノードのドラッグは jsdom に `elementFromPoint` が無いためテストしていない（並び替え・左右の入れ替えの判定は `moveNodeTo` の単体テストで検証し、実際のドラッグは Chromium で確認する）。
   - 画像書き出し（`src/export/`）: 画像サイズの計算は入出力で、描画は呼び出しを記録する偽の Canvas コンテキスト（Proxy）で検証する。jsdom には Canvas の実装が無い（`getContext` は null を返すモック）ので、実際の見た目は Chromium で目視確認すること。保存先の切り替えは `window.mindmapApi` を差し替えて検証する。
   - Electron のメインプロセス（`main.ts` / `menu.ts` / `preload.ts`）は Electron 本体に依存するためテスト対象外。ファイル入出力（`mapFiles.ts`）は一時ディレクトリと `MINDMAP_DATA_DIR` で検証する。

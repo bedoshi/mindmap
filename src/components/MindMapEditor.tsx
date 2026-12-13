@@ -12,11 +12,17 @@ import { imageFileName, renderMapPng } from '../export/mapImage'
 import { downloadBlob, saveImage } from '../export/saveImage'
 import type { MapLibrary } from '../hooks/useMapLibrary'
 import { useMindMap } from '../hooks/useMindMap'
+import { parseClipboardHtml, toClipboardPayload, type ClipboardPayload } from '../model/clipboard'
 import { computeLayout } from '../model/layout'
 import {
   collectSubtree,
+  countDuplicateNodes,
   countSubtree,
+  countTemplateNodes,
+  duplicateNodes,
   expandAncestors,
+  extractTemplates,
+  insertTemplates,
   movableNodeIds,
   moveNodesTo,
   moveRoots,
@@ -27,6 +33,7 @@ import {
   updateText,
   visibleChildren,
   type DropPosition,
+  type NodeTemplate,
 } from '../model/mindmap'
 import { findMatches, isSearchable } from '../model/search'
 import type { MindMap, NodeId, Side } from '../model/types'
@@ -505,13 +512,197 @@ export function MindMapEditor({ initialMap, library }: Props) {
     [store, setSelectedId],
   )
 
+  /**
+   * ids のノードを子孫ごとまとめて削除し（メインのルートは除く。Undo は 1 回分）、
+   * anchor（基準のノード）の隣など、残るノードを選択する。削除するものが無ければ false
+   */
+  const removeNodesAndSelect = useCallback(
+    (ids: NodeId[], anchor: NodeId): boolean => {
+      if (removableNodeIds(map, ids).length === 0) return false
+      const next = nodeToSelectAfterRemoveNodes(map, ids, anchor)
+      store.removeMany(ids)
+      setSelectedId(next)
+      return true
+    },
+    [map, store, setSelectedId],
+  )
+
   /** 選択中のノードを子孫ごとまとめて削除する（メインのルートは除く）。Undo は 1 回分 */
   const removeSelected = useCallback(() => {
-    if (selected === null || removableNodeIds(map, selectedIds).length === 0) return
-    const next = nodeToSelectAfterRemoveNodes(map, selectedIds, selected)
-    store.removeMany(selectedIds)
-    setSelectedId(next)
-  }, [map, selected, selectedIds, store, setSelectedId])
+    if (selected === null) return
+    removeNodesAndSelect(selectedIds, selected)
+  }, [selected, selectedIds, removeNodesAndSelect])
+
+  // ---- コピー・切り取り・貼り付け・複製 ----
+
+  /** 選択が無いときの案内 */
+  const needSelection = useCallback(
+    (action: string) => showMessage(`${action}には、先にノードを選択してください`),
+    [showMessage],
+  )
+
+  /** ids のノード（子孫を含む）のコピー用データ。メインのルートも含められる */
+  const payloadOf = useCallback(
+    (ids: NodeId[]): ClipboardPayload | null => {
+      const templates = extractTemplates(map, ids)
+      return templates.length === 0 ? null : toClipboardPayload(templates)
+    },
+    [map],
+  )
+
+  /** templates を parentId の子として貼り付け、貼り付けたノードを選択する（Undo は 1 回分） */
+  const pasteTemplates = useCallback(
+    (parentId: NodeId, templates: NodeTemplate[]) => {
+      const newIds = Array.from({ length: countTemplateNodes(templates) }, () => newId())
+      const { rootIds } = insertTemplates(map, parentId, templates, newIds)
+      if (rootIds.length === 0) return
+      store.paste(parentId, templates, newIds)
+      setSelection({ ids: rootIds, anchor: rootIds[rootIds.length - 1] })
+    },
+    [map, store],
+  )
+
+  /** クリップボードの text/html のノードのデータを、parentId の子として貼り付ける */
+  const pasteFromHtml = useCallback(
+    (html: string, parentId: NodeId | null) => {
+      if (parentId === null) {
+        needSelection('貼り付ける')
+        return
+      }
+      const templates = parseClipboardHtml(html)
+      if (!templates) {
+        showMessage('クリップボードにコピーしたノードがありません')
+        return
+      }
+      pasteTemplates(parentId, templates)
+    },
+    [needSelection, showMessage, pasteTemplates],
+  )
+
+  /** ids のノードを複製し、複製したノードを選択する（Undo は 1 回分）。メインのルートは複製できない */
+  const duplicateNodesAndSelect = useCallback(
+    (ids: NodeId[]) => {
+      if (ids.length === 0) {
+        needSelection('複製する')
+        return
+      }
+      const newIds = Array.from({ length: countDuplicateNodes(map, ids) }, () => newId())
+      const { rootIds } = duplicateNodes(map, ids, newIds)
+      if (rootIds.length === 0) {
+        showMessage('メインのルートは複製できません')
+        return
+      }
+      store.duplicate(ids, newIds)
+      setSelection({ ids: rootIds, anchor: rootIds[rootIds.length - 1] })
+    },
+    [map, store, needSelection, showMessage],
+  )
+
+  /** 切り取りの後始末（コピー済みのノードを削除する）。メインのルートだけのときはコピーだけで終わる */
+  const finishCut = useCallback(
+    (ids: NodeId[], anchor: NodeId) => {
+      if (!removeNodesAndSelect(ids, anchor)) {
+        showMessage('メインのルートは切り取れないため、コピーだけしました')
+      }
+    },
+    [removeNodesAndSelect, showMessage],
+  )
+
+  // クリップボードのイベント（Ctrl+C / X / V、Electron の「編集」メニュー）。
+  // 編集中・入力欄の中・右クリックメニューの表示中は、ブラウザ標準のコピー・貼り付けに任せる
+  useEffect(() => {
+    const isHandled = (e: ClipboardEvent) =>
+      !editing &&
+      !editingCell &&
+      !menu &&
+      !(
+        e.target instanceof Element &&
+        e.target.closest('input, textarea, select, [contenteditable="true"]')
+      )
+
+    const copyToEvent = (e: ClipboardEvent, cut: boolean) => {
+      if (!isHandled(e)) return
+      e.preventDefault()
+      if (selected === null || selectedIds.length === 0) {
+        needSelection(cut ? '切り取る' : 'コピーする')
+        return
+      }
+      const payload = payloadOf(selectedIds)
+      if (!payload || !e.clipboardData) return
+      e.clipboardData.setData('text/plain', payload.text)
+      e.clipboardData.setData('text/html', payload.html)
+      if (cut) finishCut(selectedIds, selected)
+      else showMessage('コピーしました')
+    }
+    const handleCopy = (e: ClipboardEvent) => copyToEvent(e, false)
+    const handleCut = (e: ClipboardEvent) => copyToEvent(e, true)
+    const handlePaste = (e: ClipboardEvent) => {
+      if (!isHandled(e)) return
+      e.preventDefault()
+      pasteFromHtml(e.clipboardData?.getData('text/html') ?? '', selected)
+    }
+    window.addEventListener('copy', handleCopy)
+    window.addEventListener('cut', handleCut)
+    window.addEventListener('paste', handlePaste)
+    return () => {
+      window.removeEventListener('copy', handleCopy)
+      window.removeEventListener('cut', handleCut)
+      window.removeEventListener('paste', handlePaste)
+    }
+  }, [
+    editing,
+    editingCell,
+    menu,
+    selected,
+    selectedIds,
+    needSelection,
+    payloadOf,
+    finishCut,
+    showMessage,
+    pasteFromHtml,
+  ])
+
+  /** 右クリックメニューからのコピー・切り取り。イベントが無いので非同期のクリップボード API で書き込む */
+  const copyFromMenu = useCallback(
+    async (ids: NodeId[], anchor: NodeId, cut: boolean) => {
+      const payload = payloadOf(ids)
+      if (!payload) return
+      try {
+        await navigator.clipboard.write([
+          new ClipboardItem({
+            'text/plain': new Blob([payload.text], { type: 'text/plain' }),
+            'text/html': new Blob([payload.html], { type: 'text/html' }),
+          }),
+        ])
+      } catch {
+        showMessage('クリップボードに書き込めませんでした。Ctrl+C で試してください')
+        return
+      }
+      if (cut) finishCut(ids, anchor)
+      else showMessage('コピーしました')
+    },
+    [payloadOf, finishCut, showMessage],
+  )
+
+  /** 右クリックメニューからの貼り付け。非同期のクリップボード API で読む（Web 版は許可を求められることがある） */
+  const pasteFromMenu = useCallback(
+    async (parentId: NodeId) => {
+      let html = ''
+      try {
+        for (const item of await navigator.clipboard.read()) {
+          if (item.types.includes('text/html')) {
+            html = await (await item.getType('text/html')).text()
+            break
+          }
+        }
+      } catch {
+        showMessage('クリップボードを読み取れませんでした。Ctrl+V で貼り付けてください')
+        return
+      }
+      pasteFromHtml(html, parentId)
+    },
+    [pasteFromHtml, showMessage],
+  )
 
   const commitAndAddChild = useCallback(() => {
     if (!editing) return
@@ -711,6 +902,12 @@ export function MindMapEditor({ initialMap, library }: Props) {
         fitToView()
         return
       }
+      if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'd') {
+        // ブラウザのブックマーク操作を止めて、選択中のノードを複製する
+        e.preventDefault()
+        duplicateNodesAndSelect(selectedIds)
+        return
+      }
       if (mod || e.altKey) return
 
       if (e.key === 'Escape') {
@@ -777,6 +974,7 @@ export function MindMapEditor({ initialMap, library }: Props) {
     addChild,
     addSibling,
     removeSelected,
+    duplicateNodesAndSelect,
     startEdit,
     navigate,
     zoomAtCenter,
@@ -1021,6 +1219,24 @@ export function MindMapEditor({ initialMap, library }: Props) {
 
   const closeContextMenu = useCallback(() => setContextMenu(null), [])
 
+  /** コピー・切り取り・貼り付け・複製の項目。ids が対象のノード、anchor が貼り付け先（基準のノード） */
+  const clipboardMenuItems = (ids: NodeId[], anchor: NodeId): ContextMenuItem[] => [
+    { kind: 'item', label: 'コピー', onSelect: () => void copyFromMenu(ids, anchor, false) },
+    {
+      kind: 'item',
+      label: '切り取り',
+      disabled: removableNodeIds(map, ids).length === 0,
+      onSelect: () => void copyFromMenu(ids, anchor, true),
+    },
+    { kind: 'item', label: '貼り付け', onSelect: () => void pasteFromMenu(anchor) },
+    {
+      kind: 'item',
+      label: '複製',
+      disabled: countDuplicateNodes(map, ids) === 0,
+      onSelect: () => duplicateNodesAndSelect(ids),
+    },
+  ]
+
   const contextMenuItems = (target: ContextMenuState): ContextMenuItem[] => {
     if (target.kind === 'canvas') {
       const { mapX, mapY } = target
@@ -1034,6 +1250,8 @@ export function MindMapEditor({ initialMap, library }: Props) {
     if (selectedIds.length > 1 && selectedIdSet.has(id)) {
       const count = removableNodeIds(map, selectedIds).length
       return [
+        ...clipboardMenuItems(selectedIds, selected ?? id),
+        { kind: 'separator' },
         {
           kind: 'item',
           label: `選択したノードを削除（${count} 個）`,
@@ -1078,6 +1296,8 @@ export function MindMapEditor({ initialMap, library }: Props) {
       )
     }
     items.push(
+      { kind: 'separator' },
+      ...clipboardMenuItems([id], id),
       { kind: 'separator' },
       {
         kind: 'item',
@@ -1229,7 +1449,7 @@ export function MindMapEditor({ initialMap, library }: Props) {
         <ContextMenu x={menu.x} y={menu.y} items={contextMenuItems(menu)} onClose={closeContextMenu} />
       )}
       <div className="help">
-        Tab: 子を追加 / Enter: 兄弟を追加 / Delete: 削除 / Ctrl+クリック: 複数選択 / F2・ダブルクリック: 編集 / 矢印キー: 移動 /
+        Tab: 子を追加 / Enter: 兄弟を追加 / Delete: 削除 / Ctrl+クリック: 複数選択 / Ctrl+C・X・V: コピー・切り取り・貼り付け / Ctrl+D: 複製 / F2・ダブルクリック: 編集 / 矢印キー: 移動 /
         ドラッグ: 付け替え（中央へ）・並び替え（上端 / 下端へ）・ルートの移動 / 余白をダブルクリック: フローティングノード / ホイール: スクロール / Ctrl+ホイール: ズーム / Ctrl+S: 保存 / Ctrl+F: 検索 / 右クリック: メニュー（テーブルの追加・行と列の編集）
       </div>
       {(message ?? errorMessage) && <div className="message">{message ?? errorMessage}</div>}

@@ -371,6 +371,185 @@ export function moveNodesTo(
   return result
 }
 
+// ---- コピー・貼り付け・複製 ----
+
+/**
+ * コピーしたノードの部分木。ID・親子の ID・座標・左右の側は持たない（貼り付け先で決まるため）。
+ * テーブルノードは table を持ち、text は空
+ */
+export interface NodeTemplate {
+  text: string
+  collapsed: boolean
+  table?: string[][]
+  children: NodeTemplate[]
+}
+
+/** 部分木（id とその子孫）を ID を持たない形で取り出す。存在しない id は null */
+export function extractTemplate(map: MindMap, id: NodeId): NodeTemplate | null {
+  const node = map.nodes[id]
+  if (!node) return null
+  const template: NodeTemplate = {
+    text: node.table ? '' : node.text,
+    collapsed: node.collapsed,
+    children: node.children
+      .map((childId) => extractTemplate(map, childId))
+      .filter((child): child is NodeTemplate => child !== null),
+  }
+  if (node.table) template.table = node.table.map((cells) => [...cells])
+  return template
+}
+
+/**
+ * ids のノードの部分木を、表示順に取り出す（子孫は祖先にまとめる）。
+ * メインのルートも対象にできる（貼り付けたときは通常のノードになる）
+ */
+export function extractTemplates(map: MindMap, ids: readonly NodeId[]): NodeTemplate[] {
+  return topLevelNodeIds(map, ids)
+    .map((id) => extractTemplate(map, id))
+    .filter((template): template is NodeTemplate => template !== null)
+}
+
+/** templates に含まれるノードの総数（貼り付けに必要な新しい ID の数） */
+export function countTemplateNodes(templates: readonly NodeTemplate[]): number {
+  return templates.reduce((sum, t) => sum + 1 + countTemplateNodes(t.children), 0)
+}
+
+/** 結果のマップと、新しく作った最上位のノードの ID（挿入順） */
+export interface InsertResult {
+  map: MindMap
+  rootIds: NodeId[]
+}
+
+/** 新しい ID として使えるか（必要な数があり、重複せず、既存のノードとも重ならない） */
+function usableNewIds(map: MindMap, newIds: readonly NodeId[], count: number): boolean {
+  if (newIds.length < count) return false
+  const used = newIds.slice(0, count)
+  return new Set(used).size === count && used.every((id) => !map.nodes[id])
+}
+
+/**
+ * templates から作ったノード（と子孫）を nodes に書き込み、最上位のノードの ID を返す。
+ * newIds を先頭から順に（親 → 子の深さ優先で）使う。take は次の ID を取り出す関数
+ */
+function materialize(
+  template: NodeTemplate,
+  parentId: NodeId | null,
+  take: () => NodeId,
+  nodes: Record<NodeId, MindMapNode>,
+): NodeId {
+  const id = take()
+  const node: MindMapNode = {
+    id,
+    text: template.table ? '' : template.text,
+    parentId,
+    children: [],
+    collapsed: template.collapsed && template.children.length > 0,
+  }
+  if (template.table) node.table = template.table.map((cells) => [...cells])
+  nodes[id] = node
+  node.children = template.children.map((child) => materialize(child, id, take, nodes))
+  return id
+}
+
+/**
+ * templates を parentId の子として挿入する（親は展開される）。index は挿入位置で、省略時は末尾。
+ * 新しいノードの ID は newIds を先頭から順に使う（reducer を純粋に保つため、呼び出し側が生成して渡す。
+ * 必要な数は countTemplateNodes）。親が無い・templates が空・newIds が足りない・重複するときは、変更しない。
+ * ルート直下に入るときの側は、side を指定しなければ左右のバランスで決める
+ */
+export function insertTemplates(
+  map: MindMap,
+  parentId: NodeId,
+  templates: readonly NodeTemplate[],
+  newIds: readonly NodeId[],
+  options: { index?: number; side?: Side } = {},
+): InsertResult {
+  const parent = map.nodes[parentId]
+  const count = countTemplateNodes(templates)
+  if (!parent || count === 0 || !usableNewIds(map, newIds, count)) return { map, rootIds: [] }
+
+  const nodes = { ...map.nodes }
+  const children = [...parent.children]
+  const at = Math.max(0, Math.min(options.index ?? children.length, children.length))
+  const toRoot = parent.parentId === null
+  let cursor = 0
+  const take = () => newIds[cursor++]
+  const rootIds: NodeId[] = []
+  for (const template of templates) {
+    const id = materialize(template, parentId, take, nodes)
+    // 側は、このノードを親の子に加える前の状態で決める（自分自身を数えないため）
+    if (toRoot) {
+      nodes[id] = withSide(nodes[id], options.side ?? pickSide({ ...map, nodes }, parentId))
+    }
+    children.splice(at + rootIds.length, 0, id)
+    nodes[parentId] = { ...parent, children: [...children], collapsed: false }
+    rootIds.push(id)
+  }
+  return { map: { ...map, nodes }, rootIds }
+}
+
+/** フローティングノードを複製したときの、元の位置からのずれ */
+export const DUPLICATE_OFFSET = 40
+
+/** 複製に必要な新しい ID の数 */
+export function countDuplicateNodes(map: MindMap, ids: readonly NodeId[]): number {
+  return topLevelNodeIds(
+    map,
+    ids.filter((id) => id !== map.rootId),
+  ).reduce((sum, id) => sum + countSubtree(map, id), 0)
+}
+
+/**
+ * ids のノード（子孫を含む）を複製する。メインのルートは複製しない。
+ * ルート以外は元のノードのすぐ後ろの兄弟として（同じ側に）置き、フローティングノードは少しずらした位置に
+ * 別のフローティングノードとして置く。新しい ID は newIds を使う（必要な数は countDuplicateNodes）。
+ * rootIds は新しく作った最上位のノード
+ */
+export function duplicateNodes(
+  map: MindMap,
+  ids: readonly NodeId[],
+  newIds: readonly NodeId[],
+): InsertResult {
+  const targets = topLevelNodeIds(
+    map,
+    ids.filter((id) => id !== map.rootId),
+  )
+  const count = countDuplicateNodes(map, ids)
+  if (targets.length === 0 || !usableNewIds(map, newIds, count)) return { map, rootIds: [] }
+
+  let result = map
+  let offset = 0
+  const rootIds: NodeId[] = []
+  for (const id of targets) {
+    const node = map.nodes[id]
+    const template = extractTemplate(map, id)!
+    const used = countTemplateNodes([template])
+    const ids = newIds.slice(offset, offset + used)
+    offset += used
+    if (node.parentId === null) {
+      const nodes = { ...result.nodes }
+      let cursor = 0
+      const newRootId = materialize(template, null, () => ids[cursor++], nodes)
+      nodes[newRootId] = {
+        ...nodes[newRootId],
+        x: (node.x ?? 0) + DUPLICATE_OFFSET,
+        y: (node.y ?? 0) + DUPLICATE_OFFSET,
+      }
+      result = { ...result, floatingRootIds: [...result.floatingRootIds, newRootId], nodes }
+      rootIds.push(newRootId)
+    } else {
+      const index = result.nodes[node.parentId].children.indexOf(id) + 1
+      const inserted = insertTemplates(result, node.parentId, [template], ids, {
+        index,
+        side: node.side,
+      })
+      result = inserted.map
+      rootIds.push(...inserted.rootIds)
+    }
+  }
+  return { map: result, rootIds }
+}
+
 // ---- テーブルノード ----
 
 /** 新しく追加するテーブルの既定の大きさ */
