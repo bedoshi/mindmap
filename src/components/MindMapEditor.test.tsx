@@ -1,6 +1,6 @@
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { MapLibrary } from '../hooks/useMapLibrary'
 import { addChild, addTableChild, createMindMap, toggleCollapse } from '../model/mindmap'
 import type { MindMap } from '../model/types'
@@ -29,8 +29,8 @@ function createLibrary(map: MindMap, overrides: Partial<MapLibrary> = {}): MapLi
 
 function renderEditor(map: MindMap = createMindMap('中心')) {
   const library = createLibrary(map)
-  const { container } = render(<MindMapEditor initialMap={map} library={library} />)
-  return { library, container }
+  const { container, unmount } = render(<MindMapEditor initialMap={map} library={library} />)
+  return { library, container, unmount }
 }
 
 describe('MindMapEditor', () => {
@@ -782,7 +782,7 @@ describe('MindMapEditor', () => {
       expect(nodeOf('C')).not.toHaveClass('selected')
     })
 
-    it('選択中のノードを右クリックすると、選択を保ったまま一括削除のメニューだけが出る', async () => {
+    it('選択中のノードを右クリックすると、選択を保ったまま一括操作のメニューが出る', async () => {
       const user = userEvent.setup()
       renderEditor(multiMap())
       await user.click(screen.getByText('A'))
@@ -791,7 +791,7 @@ describe('MindMapEditor', () => {
       await user.pointer({ keys: '[MouseRight]', target: screen.getByText('A') })
 
       expect(nodeOf('B')).toHaveClass('selected')
-      expect(screen.getAllByRole('menuitem')).toHaveLength(1)
+      expect(screen.queryByRole('menuitem', { name: '子ノードを追加' })).not.toBeInTheDocument()
       await user.click(screen.getByRole('menuitem', { name: '選択したノードを削除（2 個）' }))
       expect(screen.queryByText('A')).not.toBeInTheDocument()
       expect(screen.queryByText('B')).not.toBeInTheDocument()
@@ -835,6 +835,385 @@ describe('MindMapEditor', () => {
       await user.click(within(nodeOf('A')).getByTitle('展開する'))
       expect(nodeOf('A1')).not.toHaveClass('selected')
       expect(nodeOf('B')).toHaveClass('selected')
+    })
+  })
+
+  describe('コピー・切り取り・貼り付け・複製', () => {
+    /** 中心の直下に A・B、A の下に A1 を持つマップ */
+    function clipMap() {
+      const base = createMindMap('中心')
+      let map = addChild(base, base.rootId, 'a', 'A')
+      map = addChild(map, base.rootId, 'b', 'B')
+      map = addChild(map, 'a', 'a1', 'A1')
+      return map
+    }
+
+    const nodeOf = (text: string) => screen.getByText(text).closest<HTMLElement>('[data-node-id]')!
+
+    /** クリップボードイベントに渡す、メモリ上のクリップボード */
+    function createClipboard(initial: Record<string, string> = {}) {
+      const data: Record<string, string> = { ...initial }
+      return {
+        data,
+        clipboardData: {
+          setData: (type: string, value: string) => {
+            data[type] = value
+          },
+          getData: (type: string) => data[type] ?? '',
+        },
+      }
+    }
+
+    const copy = (clipboard: ReturnType<typeof createClipboard>) =>
+      fireEvent.copy(document.body, { clipboardData: clipboard.clipboardData })
+    const cut = (clipboard: ReturnType<typeof createClipboard>) =>
+      fireEvent.cut(document.body, { clipboardData: clipboard.clipboardData })
+    const paste = (clipboard: ReturnType<typeof createClipboard>) =>
+      fireEvent.paste(document.body, { clipboardData: clipboard.clipboardData })
+
+    it('コピーすると、text/plain にアウトライン、text/html にこのアプリ用のデータが入る', async () => {
+      const user = userEvent.setup()
+      renderEditor(clipMap())
+      const clipboard = createClipboard()
+      await user.click(screen.getByText('A'))
+
+      copy(clipboard)
+
+      expect(clipboard.data['text/plain']).toBe('- A\n  - A1')
+      expect(clipboard.data['text/html']).toContain('data-mindmap-nodes')
+      expect(screen.getByText('コピーしました')).toBeInTheDocument()
+    })
+
+    it('コピーしたノードを別のノードに貼り付けると、子孫ごと子として追加され、貼り付けたノードが選択される', async () => {
+      const user = userEvent.setup()
+      const { library } = renderEditor(clipMap())
+      const clipboard = createClipboard()
+      await user.click(screen.getByText('A'))
+      copy(clipboard)
+      await user.click(screen.getByText('B'))
+
+      paste(clipboard)
+
+      const reported = vi.mocked(library.reportChange).mock.lastCall?.[0]
+      const b = reported!.nodes['b']
+      expect(b.children).toHaveLength(1)
+      const pasted = reported!.nodes[b.children[0]]
+      expect(pasted.text).toBe('A')
+      expect(reported!.nodes[pasted.children[0]].text).toBe('A1')
+      // 元の A（と A1）は残り、貼り付けた A が選択されている
+      expect(screen.getAllByText('A')).toHaveLength(2)
+      expect(document.querySelectorAll('.node.selected')).toHaveLength(1)
+      expect(document.querySelector(`.node.selected[data-node-id="${b.children[0]}"]`)).not.toBeNull()
+    })
+
+    it('別のマップに切り替えても（エディタを作り直しても）、クリップボードから貼り付けられる', async () => {
+      const user = userEvent.setup()
+      const first = renderEditor(clipMap())
+      const clipboard = createClipboard()
+      await user.click(screen.getByText('A'))
+      copy(clipboard)
+      first.unmount()
+      renderEditor(createMindMap('別のマップ'))
+
+      paste(clipboard)
+
+      expect(screen.getByText('A')).toBeInTheDocument()
+      expect(screen.getByText('A1')).toBeInTheDocument()
+    })
+
+    it('何も選択していないときは、貼り付けず、先に選択するよう案内する', async () => {
+      const user = userEvent.setup()
+      renderEditor(clipMap())
+      const clipboard = createClipboard()
+      await user.click(screen.getByText('A'))
+      copy(clipboard)
+      await user.keyboard('{Escape}')
+
+      paste(clipboard)
+
+      expect(screen.getAllByText('A')).toHaveLength(1)
+      expect(screen.getByText('貼り付けるには、先にノードを選択してください')).toBeInTheDocument()
+    })
+
+    it('何も選択していないときの、コピー・切り取り・複製も、案内だけを出す', async () => {
+      const user = userEvent.setup()
+      renderEditor(clipMap())
+      const clipboard = createClipboard()
+      await user.keyboard('{Escape}')
+
+      copy(clipboard)
+      expect(screen.getByText('コピーするには、先にノードを選択してください')).toBeInTheDocument()
+      cut(clipboard)
+      expect(screen.getByText('切り取るには、先にノードを選択してください')).toBeInTheDocument()
+      await user.keyboard('{Control>}d{/Control}')
+      expect(screen.getByText('複製するには、先にノードを選択してください')).toBeInTheDocument()
+
+      expect(clipboard.data).toEqual({})
+      expect(screen.getAllByText('A')).toHaveLength(1)
+    })
+
+    it('このアプリのデータが無いクリップボードを貼り付けようとすると、案内を出して何もしない', async () => {
+      const user = userEvent.setup()
+      renderEditor(clipMap())
+      await user.click(screen.getByText('B'))
+
+      paste(createClipboard({ 'text/plain': '外部のテキスト', 'text/html': '<p>外部</p>' }))
+
+      expect(screen.getByText('クリップボードにコピーしたノードがありません')).toBeInTheDocument()
+      expect(screen.queryByText('外部のテキスト')).not.toBeInTheDocument()
+    })
+
+    it('切り取ると、ノードが消えてクリップボードに入り、貼り付けで戻せる。切り取りは Undo 1 回で戻る', async () => {
+      const user = userEvent.setup()
+      renderEditor(clipMap())
+      const clipboard = createClipboard()
+      await user.click(screen.getByText('A'))
+
+      cut(clipboard)
+
+      expect(screen.queryByText('A')).not.toBeInTheDocument()
+      expect(screen.queryByText('A1')).not.toBeInTheDocument()
+      expect(clipboard.data['text/plain']).toBe('- A\n  - A1')
+
+      await user.click(screen.getByText('B'))
+      paste(clipboard)
+      expect(screen.getByText('A1')).toBeInTheDocument()
+
+      await user.keyboard('{Control>}z{/Control}')
+      await user.keyboard('{Control>}z{/Control}')
+      expect(screen.getByText('A')).toBeInTheDocument()
+      expect(screen.getByText('A1')).toBeInTheDocument()
+    })
+
+    it('メインのルートを切り取ると、コピーだけして削除しない', async () => {
+      renderEditor(clipMap())
+      const clipboard = createClipboard()
+
+      cut(clipboard)
+
+      expect(screen.getByText('中心')).toBeInTheDocument()
+      expect(screen.getByText('A')).toBeInTheDocument()
+      expect(clipboard.data['text/plain']).toContain('- 中心')
+      expect(screen.getByText('メインのルートは切り取れないため、コピーだけしました')).toBeInTheDocument()
+    })
+
+    it('複数選択したノードをまとめてコピーできる', async () => {
+      const user = userEvent.setup()
+      renderEditor(clipMap())
+      const clipboard = createClipboard()
+      await user.click(screen.getByText('A'))
+      await user.keyboard('{Control>}')
+      await user.click(screen.getByText('B'))
+      await user.keyboard('{/Control}')
+
+      copy(clipboard)
+
+      expect(clipboard.data['text/plain']).toBe('- A\n  - A1\n- B')
+    })
+
+    it('ノードの編集中は、ブラウザ標準のコピー・貼り付けに任せる', async () => {
+      const user = userEvent.setup()
+      renderEditor(clipMap())
+      const clipboard = createClipboard()
+      await user.click(screen.getByText('A'))
+      await user.keyboard('{F2}')
+      const input = screen.getByRole('textbox')
+
+      fireEvent.copy(input, { clipboardData: clipboard.clipboardData })
+
+      expect(clipboard.data).toEqual({})
+      expect(screen.queryByText('コピーしました')).not.toBeInTheDocument()
+    })
+
+    it('Ctrl+D で、選択中のノードが子孫ごと元の直後に複製され、複製したノードが選択される', async () => {
+      const user = userEvent.setup()
+      const { library } = renderEditor(clipMap())
+      await user.click(screen.getByText('A'))
+
+      await user.keyboard('{Control>}d{/Control}')
+
+      expect(screen.getAllByText('A')).toHaveLength(2)
+      expect(screen.getAllByText('A1')).toHaveLength(2)
+      const reported = vi.mocked(library.reportChange).mock.lastCall?.[0]
+      const rootChildren = reported!.nodes[reported!.rootId].children
+      expect(rootChildren).toHaveLength(3)
+      expect(rootChildren[0]).toBe('a')
+      expect(reported!.nodes[rootChildren[1]].text).toBe('A')
+      expect(document.querySelector(`.node.selected[data-node-id="${rootChildren[1]}"]`)).not.toBeNull()
+    })
+
+    it('複製は Undo 1 回で元に戻る', async () => {
+      const user = userEvent.setup()
+      renderEditor(clipMap())
+      await user.click(screen.getByText('A'))
+      await user.keyboard('{Control>}d{/Control}')
+
+      await user.keyboard('{Control>}z{/Control}')
+
+      expect(screen.getAllByText('A')).toHaveLength(1)
+    })
+
+    it('メインのルートだけを選んでいるときの Ctrl+D は、複製できない旨を案内する', async () => {
+      const user = userEvent.setup()
+      renderEditor(clipMap())
+
+      await user.keyboard('{Control>}d{/Control}')
+
+      expect(screen.getByText('メインのルートは複製できません')).toBeInTheDocument()
+      expect(screen.getAllByText('中心')).toHaveLength(1)
+    })
+
+    describe('右クリックメニュー', () => {
+      /** 非同期のクリップボード API のモック（jsdom には無い） */
+      function mockAsyncClipboard(html = '') {
+        const write = vi.fn(async () => {})
+        const read = vi.fn(async () => [
+          { types: ['text/html'], getType: async () => ({ text: async () => html }) },
+        ])
+        class FakeClipboardItem {
+          items: Record<string, Blob>
+          constructor(items: Record<string, Blob>) {
+            this.items = items
+          }
+        }
+        vi.stubGlobal('ClipboardItem', FakeClipboardItem)
+        Object.defineProperty(navigator, 'clipboard', { value: { write, read }, configurable: true })
+        return { write, read }
+      }
+
+      afterEach(() => {
+        vi.unstubAllGlobals()
+        Reflect.deleteProperty(navigator, 'clipboard')
+      })
+
+      it('ノードのメニューに、コピー・切り取り・貼り付け・複製が並ぶ', async () => {
+        const user = userEvent.setup()
+        renderEditor(clipMap())
+
+        await user.pointer({ keys: '[MouseRight]', target: screen.getByText('A') })
+
+        for (const name of ['コピー', '切り取り', '貼り付け', '複製']) {
+          expect(screen.getByRole('menuitem', { name })).toBeInTheDocument()
+        }
+      })
+
+      it('メインのルートのメニューでは、切り取りと複製が選べない', async () => {
+        const user = userEvent.setup()
+        renderEditor(clipMap())
+
+        await user.pointer({ keys: '[MouseRight]', target: screen.getByText('中心') })
+
+        expect(screen.getByRole('menuitem', { name: 'コピー' })).toBeEnabled()
+        expect(screen.getByRole('menuitem', { name: '切り取り' })).toBeDisabled()
+        expect(screen.getByRole('menuitem', { name: '複製' })).toBeDisabled()
+      })
+
+      it('「コピー」でクリップボードに書き込む', async () => {
+        const user = userEvent.setup()
+        const { write } = mockAsyncClipboard()
+        renderEditor(clipMap())
+
+        await user.pointer({ keys: '[MouseRight]', target: screen.getByText('A') })
+        await user.click(screen.getByRole('menuitem', { name: 'コピー' }))
+
+        expect(write).toHaveBeenCalledTimes(1)
+        const written = (write.mock.calls as unknown[][])[0][0] as { items: Record<string, Blob> }[]
+        expect(Object.keys(written[0].items).sort()).toEqual(['text/html', 'text/plain'])
+        expect(await screen.findByText('コピーしました')).toBeInTheDocument()
+      })
+
+      it('「切り取り」で書き込んだあと、ノードを削除する', async () => {
+        const user = userEvent.setup()
+        const { write } = mockAsyncClipboard()
+        renderEditor(clipMap())
+
+        await user.pointer({ keys: '[MouseRight]', target: screen.getByText('A') })
+        await user.click(screen.getByRole('menuitem', { name: '切り取り' }))
+
+        await waitFor(() => expect(screen.queryByText('A')).not.toBeInTheDocument())
+        expect(write).toHaveBeenCalledTimes(1)
+      })
+
+      it('書き込みに失敗したときは、切り取りでノードを削除しない', async () => {
+        const user = userEvent.setup()
+        const { write } = mockAsyncClipboard()
+        write.mockRejectedValueOnce(new Error('denied'))
+        renderEditor(clipMap())
+
+        await user.pointer({ keys: '[MouseRight]', target: screen.getByText('A') })
+        await user.click(screen.getByRole('menuitem', { name: '切り取り' }))
+
+        expect(await screen.findByText(/クリップボードに書き込めませんでした/)).toBeInTheDocument()
+        expect(screen.getByText('A')).toBeInTheDocument()
+      })
+
+      it('「貼り付け」で、右クリックしたノードの子として貼り付ける', async () => {
+        const user = userEvent.setup()
+        const clipboard = createClipboard()
+        const source = renderEditor(clipMap())
+        await user.click(screen.getByText('A'))
+        copy(clipboard)
+        source.unmount()
+        const { read } = mockAsyncClipboard(clipboard.data['text/html'])
+        renderEditor(clipMap())
+
+        await user.pointer({ keys: '[MouseRight]', target: screen.getByText('B') })
+        await user.click(screen.getByRole('menuitem', { name: '貼り付け' }))
+
+        await waitFor(() => expect(screen.getAllByText('A1')).toHaveLength(2))
+        expect(read).toHaveBeenCalledTimes(1)
+      })
+
+      it('クリップボードを読み取れなかったときは、Ctrl+V を案内する', async () => {
+        const user = userEvent.setup()
+        const { read } = mockAsyncClipboard()
+        read.mockRejectedValueOnce(new Error('denied'))
+        renderEditor(clipMap())
+
+        await user.pointer({ keys: '[MouseRight]', target: screen.getByText('B') })
+        await user.click(screen.getByRole('menuitem', { name: '貼り付け' }))
+
+        expect(await screen.findByText(/Ctrl\+V で貼り付けてください/)).toBeInTheDocument()
+      })
+
+      it('「複製」でノードを複製する', async () => {
+        const user = userEvent.setup()
+        renderEditor(clipMap())
+
+        await user.pointer({ keys: '[MouseRight]', target: screen.getByText('B') })
+        await user.click(screen.getByRole('menuitem', { name: '複製' }))
+
+        expect(screen.getAllByText('B')).toHaveLength(2)
+      })
+
+      it('複数選択中のメニューにも、コピー・切り取り・貼り付け・複製と削除が並ぶ', async () => {
+        const user = userEvent.setup()
+        renderEditor(clipMap())
+        await user.click(screen.getByText('A'))
+        await user.keyboard('{Control>}')
+        await user.click(screen.getByText('B'))
+        await user.keyboard('{/Control}')
+
+        await user.pointer({ keys: '[MouseRight]', target: screen.getByText('A') })
+
+        expect(screen.getAllByRole('menuitem').map((m) => m.textContent)).toEqual([
+          'コピー',
+          '切り取り',
+          '貼り付け',
+          '複製',
+          '選択したノードを削除（2 個）',
+        ])
+        expect(nodeOf('B')).toHaveClass('selected')
+      })
+
+      it('余白のメニューには「貼り付け」を置かない', async () => {
+        const user = userEvent.setup()
+        const { container } = renderEditor(clipMap())
+
+        await user.pointer({ keys: '[MouseRight]', target: container.querySelector('.canvas')! })
+
+        expect(screen.queryByRole('menuitem', { name: '貼り付け' })).not.toBeInTheDocument()
+      })
     })
   })
 })

@@ -1,6 +1,6 @@
 import { act, renderHook } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
-import { addChild, addFloatingRoot, createMindMap } from '../model/mindmap'
+import { addChild, addFloatingRoot, createMindMap, extractTemplates } from '../model/mindmap'
 import { useMindMap } from './useMindMap'
 
 describe('useMindMap', () => {
@@ -128,6 +128,66 @@ describe('useMindMap', () => {
       act(() => result.current.removeMany([initial.rootId]))
       act(() => result.current.moveMany(['a'], 'a', 'child'))
       act(() => result.current.moveRoots(['f'], 0, 0))
+
+      expect(result.current.canUndo).toBe(false)
+      expect(result.current.map).toBe(initial)
+    })
+  })
+
+  describe('貼り付けと複製', () => {
+    function buildInitial() {
+      let map = createMindMap('root')
+      map = addChild(map, map.rootId, 'a', 'A')
+      map = addChild(map, 'a', 'a1', 'A1')
+      map = addChild(map, map.rootId, 'b', 'B')
+      return map
+    }
+
+    it('貼り付けると、渡した ID のノードが子として追加され、Undo 1 回で元に戻る', () => {
+      const initial = buildInitial()
+      const templates = extractTemplates(initial, ['a'])
+      const { result } = renderHook(() => useMindMap(initial))
+
+      act(() => result.current.paste('b', templates, ['n0', 'n1']))
+
+      expect(result.current.map.nodes['b'].children).toEqual(['n0'])
+      expect(result.current.map.nodes['n1']).toMatchObject({ text: 'A1', parentId: 'n0' })
+
+      act(() => result.current.undo())
+
+      expect(result.current.map).toBe(initial)
+    })
+
+    it('複製すると、元のノードのすぐ後ろに追加され、Undo 1 回で元に戻る', () => {
+      const initial = buildInitial()
+      const { result } = renderHook(() => useMindMap(initial))
+
+      act(() => result.current.duplicate(['a'], ['n0', 'n1']))
+
+      expect(result.current.map.nodes[initial.rootId].children).toEqual(['a', 'n0', 'b'])
+
+      act(() => result.current.undo())
+
+      expect(result.current.map).toBe(initial)
+    })
+
+    it('同じ操作でも、同じ結果になる（reducer が ID を生成しない）', () => {
+      const initial = buildInitial()
+      const first = renderHook(() => useMindMap(initial))
+      const second = renderHook(() => useMindMap(initial))
+
+      act(() => first.result.current.duplicate(['a'], ['n0', 'n1']))
+      act(() => second.result.current.duplicate(['a'], ['n0', 'n1']))
+
+      expect(first.result.current.map).toEqual(second.result.current.map)
+    })
+
+    it('変化のない貼り付け・複製は履歴に積まない', () => {
+      const initial = buildInitial()
+      const { result } = renderHook(() => useMindMap(initial))
+
+      act(() => result.current.paste('missing', extractTemplates(initial, ['a']), ['n0', 'n1']))
+      act(() => result.current.duplicate([initial.rootId], ['n0']))
 
       expect(result.current.canUndo).toBe(false)
       expect(result.current.map).toBe(initial)

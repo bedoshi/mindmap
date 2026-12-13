@@ -7,12 +7,19 @@ import {
   addFloatingTable,
   addTableChild,
   collectSubtree,
+  countDuplicateNodes,
   countSubtree,
+  countTemplateNodes,
   createMindMap,
   createTable,
+  DUPLICATE_OFFSET,
+  duplicateNodes,
   expandAncestors,
+  extractTemplate,
+  extractTemplates,
   insertTableColumn,
   insertTableRow,
+  insertTemplates,
   isDescendant,
   moveNode,
   movableNodeIds,
@@ -818,6 +825,290 @@ describe('複数ノードの選択に対する操作', () => {
       expect(moveRoots(map, ['f'], 0, 0)).toBe(map)
       expect(moveRoots(map, ['a'], 5, 5)).toBe(map)
       expect(moveRoots(map, [], 5, 5)).toBe(map)
+    })
+  })
+})
+
+describe('コピー・貼り付け・複製', () => {
+  /** root の直下に a（右）・b（左）・c（右）、a の下に a1, a2。a2 はテーブルノード。f はフローティングノード */
+  function buildCopyMap() {
+    let { map } = buildMap()
+    map = addChild(map, map.rootId, 'c', 'C')
+    map = addTableChild(map, 'a', 'a3', [
+      ['x', 'y'],
+      ['', 'z'],
+    ])
+    map = addFloatingRoot(map, 'f', 100, 200, 'F')
+    map = addChild(map, 'f', 'f1', 'F1')
+    return map
+  }
+
+  /** 連番の新しい ID（テスト用） */
+  const ids = (prefix: string, count: number) => Array.from({ length: count }, (_, i) => `${prefix}${i}`)
+
+  describe('extractTemplate / extractTemplates', () => {
+    it('ID・座標・側を持たない部分木として取り出す', () => {
+      const map = buildCopyMap()
+
+      expect(extractTemplate(map, 'a')).toEqual({
+        text: 'A',
+        collapsed: false,
+        children: [
+          { text: 'A1', collapsed: false, children: [] },
+          { text: 'A2', collapsed: false, children: [] },
+          {
+            text: '',
+            collapsed: false,
+            table: [
+              ['x', 'y'],
+              ['', 'z'],
+            ],
+            children: [],
+          },
+        ],
+      })
+    })
+
+    it('テーブルは別のオブジェクトにコピーする（元のマップと共有しない）', () => {
+      const map = buildCopyMap()
+
+      const template = extractTemplate(map, 'a3')!
+
+      expect(template.table).not.toBe(map.nodes['a3'].table)
+      expect(template.table![0]).not.toBe(map.nodes['a3'].table![0])
+    })
+
+    it('折りたたみの状態を保つ', () => {
+      const map = toggleCollapse(buildCopyMap(), 'a')
+
+      expect(extractTemplate(map, 'a')?.collapsed).toBe(true)
+    })
+
+    it('存在しないノードは null', () => {
+      expect(extractTemplate(buildCopyMap(), 'missing')).toBeNull()
+    })
+
+    it('複数のノードは表示順に取り出し、子孫は祖先にまとめる', () => {
+      const map = buildCopyMap()
+
+      const templates = extractTemplates(map, ['c', 'a1', 'a', 'f'])
+
+      expect(templates.map((t) => t.text)).toEqual(['A', 'C', 'F'])
+    })
+
+    it('メインのルートも取り出せる', () => {
+      const map = buildCopyMap()
+
+      const [template] = extractTemplates(map, [map.rootId])
+
+      expect(template.text).toBe('root')
+      expect(template.children.map((c) => c.text)).toEqual(['A', 'B', 'C'])
+    })
+  })
+
+  describe('countTemplateNodes', () => {
+    it('子孫を含むノードの総数を数える', () => {
+      const map = buildCopyMap()
+
+      expect(countTemplateNodes(extractTemplates(map, ['a', 'c']))).toBe(4 + 1)
+      expect(countTemplateNodes([])).toBe(0)
+    })
+  })
+
+  describe('insertTemplates', () => {
+    it('子の末尾に、新しい ID で挿入する', () => {
+      const map = buildCopyMap()
+      const templates = extractTemplates(map, ['a'])
+
+      const result = insertTemplates(map, 'c', templates, ids('n', 5))
+
+      expect(result.rootIds).toEqual(['n0'])
+      expect(result.map.nodes['c'].children).toEqual(['n0'])
+      expect(result.map.nodes['n0']).toMatchObject({ text: 'A', parentId: 'c' })
+      expect(result.map.nodes['n0'].children).toEqual(['n1', 'n2', 'n3'])
+      expect(result.map.nodes['n3'].table).toEqual([
+        ['x', 'y'],
+        ['', 'z'],
+      ])
+      // 元のノードはそのまま
+      expect(result.map.nodes['a'].children).toEqual(['a1', 'a2', 'a3'])
+    })
+
+    it('複数のノードは、マップの表示順に並べる', () => {
+      const map = buildCopyMap()
+
+      const result = insertTemplates(map, 'c', extractTemplates(map, ['b', 'a1']), ids('n', 2))
+
+      expect(result.map.nodes['c'].children.map((id) => result.map.nodes[id].text)).toEqual(['A1', 'B'])
+    })
+
+    it('折りたたまれた親は展開される', () => {
+      const map = toggleCollapse(buildCopyMap(), 'a')
+
+      const result = insertTemplates(map, 'a', extractTemplates(map, ['c']), ['n0'])
+
+      expect(result.map.nodes['a'].collapsed).toBe(false)
+    })
+
+    it('index を指定すると、その位置に挿入する', () => {
+      const map = buildCopyMap()
+
+      const result = insertTemplates(map, 'a', extractTemplates(map, ['c']), ['n0'], { index: 1 })
+
+      expect(result.map.nodes['a'].children).toEqual(['a1', 'n0', 'a2', 'a3'])
+    })
+
+    it('ルート直下に入れるときは、ノード数の少ない側に置く', () => {
+      const map = buildCopyMap()
+
+      const result = insertTemplates(map, map.rootId, extractTemplates(map, ['c']), ['n0'])
+
+      // 右は a（4 個）と c、左は b のみなので左になる
+      expect(result.map.nodes['n0'].side).toBe('left')
+    })
+
+    it('ルート直下に複数入れるとき、1 つずつ左右のバランスを見て側を決める', () => {
+      let map = createMindMap('root')
+      map = addChild(map, map.rootId, 'x', 'X')
+      const templates = [
+        { text: 'N1', collapsed: false, children: [] },
+        { text: 'N2', collapsed: false, children: [] },
+      ]
+
+      const result = insertTemplates(map, map.rootId, templates, ['n0', 'n1'])
+
+      expect(result.map.nodes['n0'].side).toBe('left')
+      expect(result.map.nodes['n1'].side).toBe('right')
+    })
+
+    it('side を指定するとそれを使い、ルートの直下でなければ側を持たない', () => {
+      const map = buildCopyMap()
+      const templates = extractTemplates(map, ['c'])
+
+      expect(insertTemplates(map, map.rootId, templates, ['n0'], { side: 'right' }).map.nodes['n0'].side).toBe('right')
+      expect(insertTemplates(map, 'a', templates, ['n0'], { side: 'right' }).map.nodes['n0'].side).toBeUndefined()
+    })
+
+    it('フローティングノードの下にも挿入できる', () => {
+      const map = buildCopyMap()
+
+      const result = insertTemplates(map, 'f', extractTemplates(map, ['c']), ['n0'])
+
+      expect(result.map.nodes['f'].children).toEqual(['f1', 'n0'])
+    })
+
+    it('メインのルートをコピーしたものは、通常のノードとして挿入される', () => {
+      const map = buildCopyMap()
+
+      const result = insertTemplates(map, 'b', extractTemplates(map, [map.rootId]), ids('n', 20))
+
+      const copied = result.map.nodes[result.rootIds[0]]
+      expect(copied).toMatchObject({ text: 'root', parentId: 'b' })
+      expect(result.map.rootId).toBe(map.rootId)
+      expect(copied.x).toBeUndefined()
+    })
+
+    it('折りたたみの状態は、子があるときだけ保つ', () => {
+      const map = createMindMap('root')
+
+      const inserted = insertTemplates(
+        map,
+        map.rootId,
+        [
+          { text: '子あり', collapsed: true, children: [{ text: '孫', collapsed: false, children: [] }] },
+          { text: '子なし', collapsed: true, children: [] },
+        ],
+        ['n0', 'n1', 'n2'],
+      )
+
+      expect(inserted.map.nodes['n0'].collapsed).toBe(true)
+      expect(inserted.map.nodes['n2'].collapsed).toBe(false)
+    })
+
+    it('親が無い・templates が空・ID が足りない・ID が重複するときは、同じ参照を返す', () => {
+      const map = buildCopyMap()
+      const templates = extractTemplates(map, ['a'])
+
+      expect(insertTemplates(map, 'missing', templates, ids('n', 5)).map).toBe(map)
+      expect(insertTemplates(map, 'c', [], ids('n', 5)).map).toBe(map)
+      expect(insertTemplates(map, 'c', templates, ids('n', 3)).map).toBe(map)
+      expect(insertTemplates(map, 'c', templates, ['n', 'n', 'n2', 'n3']).map).toBe(map)
+      expect(insertTemplates(map, 'c', templates, ['a1', 'n1', 'n2', 'n3']).map).toBe(map)
+    })
+  })
+
+  describe('duplicateNodes', () => {
+    it('元のノードのすぐ後ろの兄弟として、子孫ごと複製する', () => {
+      const map = buildCopyMap()
+
+      const result = duplicateNodes(map, ['a'], ids('n', 5))
+
+      expect(result.rootIds).toEqual(['n0'])
+      expect(result.map.nodes[map.rootId].children).toEqual(['a', 'n0', 'b', 'c'])
+      expect(result.map.nodes['n0']).toMatchObject({ text: 'A', side: 'right' })
+      expect(result.map.nodes['n0'].children).toHaveLength(3)
+    })
+
+    it('ルート直下以外では、元のノードの直後に置く', () => {
+      const map = buildCopyMap()
+
+      const result = duplicateNodes(map, ['a1'], ['n0'])
+
+      expect(result.map.nodes['a'].children).toEqual(['a1', 'n0', 'a2', 'a3'])
+    })
+
+    it('複数のノードは、それぞれの後ろに複製する。子孫は祖先にまとめる', () => {
+      const map = buildCopyMap()
+
+      const result = duplicateNodes(map, ['a1', 'a', 'c'], ids('n', 10))
+
+      // a（子 3 つを含め 4 個）と c（1 個）が複製される。a1 は a の複製に含まれる
+      expect(result.rootIds).toHaveLength(2)
+      expect(result.map.nodes[map.rootId].children).toHaveLength(5)
+      expect(result.map.nodes['a'].children).toEqual(['a1', 'a2', 'a3'])
+    })
+
+    it('フローティングノードは、少しずらした位置の別のフローティングノードとして複製する', () => {
+      const map = buildCopyMap()
+
+      const result = duplicateNodes(map, ['f'], ['n0', 'n1'])
+
+      expect(result.map.floatingRootIds).toEqual(['f', 'n0'])
+      expect(result.map.nodes['n0']).toMatchObject({
+        text: 'F',
+        parentId: null,
+        x: 100 + DUPLICATE_OFFSET,
+        y: 200 + DUPLICATE_OFFSET,
+      })
+      expect(result.map.nodes['n0'].children).toEqual(['n1'])
+    })
+
+    it('メインのルートは複製しない', () => {
+      const map = buildCopyMap()
+
+      expect(duplicateNodes(map, [map.rootId], ids('n', 50)).map).toBe(map)
+      expect(countDuplicateNodes(map, [map.rootId])).toBe(0)
+    })
+
+    it('メインのルートが一緒に選ばれていても、他のノードは複製する', () => {
+      const map = buildCopyMap()
+
+      const result = duplicateNodes(map, [map.rootId, 'c'], ['n0'])
+
+      expect(result.rootIds).toEqual(['n0'])
+    })
+
+    it('複製に必要な ID の数を数える', () => {
+      const map = buildCopyMap()
+
+      expect(countDuplicateNodes(map, ['a', 'c'])).toBe(4 + 1)
+      expect(countDuplicateNodes(map, ['a', 'a1'])).toBe(4)
+    })
+
+    it('ID が足りないときは同じ参照を返す', () => {
+      const map = buildCopyMap()
+
+      expect(duplicateNodes(map, ['a'], ids('n', 2)).map).toBe(map)
     })
   })
 })

@@ -5,7 +5,9 @@ import {
   addSibling,
   addFloatingTable,
   addTableChild,
+  duplicateNodes,
   expandAncestors,
+  insertTemplates,
   insertTableColumn,
   insertTableRow,
   moveNode,
@@ -21,6 +23,7 @@ import {
   updateTableCell,
   updateText,
   type DropPosition,
+  type NodeTemplate,
 } from '../model/mindmap'
 import type { MindMap, NodeId, Side } from '../model/types'
 
@@ -43,6 +46,8 @@ type EditAction =
   | { type: 'addFloating'; id: NodeId; x: number; y: number; text?: string }
   | { type: 'updateText'; id: NodeId; text: string }
   | { type: 'remove'; id: NodeId }
+  | { type: 'paste'; parentId: NodeId; templates: NodeTemplate[]; newIds: NodeId[] }
+  | { type: 'duplicate'; ids: NodeId[]; newIds: NodeId[] }
   | { type: 'removeMany'; ids: NodeId[] }
   | { type: 'toggleCollapse'; id: NodeId }
   | { type: 'move'; id: NodeId; parentId: NodeId; index?: number }
@@ -73,6 +78,10 @@ function applyEdit(map: MindMap, action: EditAction): MindMap {
       return updateText(map, action.id, action.text)
     case 'remove':
       return removeNode(map, action.id)
+    case 'paste':
+      return insertTemplates(map, action.parentId, action.templates, action.newIds).map
+    case 'duplicate':
+      return duplicateNodes(map, action.ids, action.newIds).map
     case 'removeMany':
       return removeNodes(map, action.ids)
     case 'toggleCollapse':
@@ -162,6 +171,17 @@ export function useMindMap(initialMap: MindMap) {
   )
   const remove = useCallback((id: NodeId) => dispatch({ type: 'remove', id }), [])
   const removeMany = useCallback((ids: NodeId[]) => dispatch({ type: 'removeMany', ids }), [])
+  /** templates を parentId の子として貼り付ける。newIds は呼び出し側が生成した新しいノード ID（必要な数だけ） */
+  const paste = useCallback(
+    (parentId: NodeId, templates: NodeTemplate[], newIds: NodeId[]) =>
+      dispatch({ type: 'paste', parentId, templates, newIds }),
+    [],
+  )
+  /** ids のノードを複製する。newIds は呼び出し側が生成した新しいノード ID（必要な数だけ） */
+  const duplicate = useCallback(
+    (ids: NodeId[], newIds: NodeId[]) => dispatch({ type: 'duplicate', ids, newIds }),
+    [],
+  )
   const toggle = useCallback((id: NodeId) => dispatch({ type: 'toggleCollapse', id }), [])
   const move = useCallback(
     (id: NodeId, parentId: NodeId, index?: number) =>
@@ -229,6 +249,8 @@ export function useMindMap(initialMap: MindMap) {
     setText,
     remove,
     removeMany,
+    paste,
+    duplicate,
     toggleCollapse: toggle,
     move,
     moveTo,
