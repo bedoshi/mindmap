@@ -10,8 +10,11 @@ import {
   insertTableRow,
   moveNode,
   moveNodeTo,
+  moveNodesTo,
   moveRoot,
+  moveRoots,
   removeNode,
+  removeNodes,
   removeTableColumn,
   removeTableRow,
   toggleCollapse,
@@ -40,10 +43,13 @@ type EditAction =
   | { type: 'addFloating'; id: NodeId; x: number; y: number; text?: string }
   | { type: 'updateText'; id: NodeId; text: string }
   | { type: 'remove'; id: NodeId }
+  | { type: 'removeMany'; ids: NodeId[] }
   | { type: 'toggleCollapse'; id: NodeId }
   | { type: 'move'; id: NodeId; parentId: NodeId; index?: number }
   | { type: 'moveTo'; id: NodeId; targetId: NodeId; position: DropPosition; side?: Side }
+  | { type: 'moveMany'; ids: NodeId[]; targetId: NodeId; position: DropPosition; side?: Side }
   | { type: 'moveRoot'; id: NodeId; x: number; y: number }
+  | { type: 'moveRoots'; ids: NodeId[]; dx: number; dy: number }
   | { type: 'addTableChild'; parentId: NodeId; id: NodeId }
   | { type: 'addFloatingTable'; id: NodeId; x: number; y: number }
   | { type: 'expandAncestors'; id: NodeId }
@@ -67,14 +73,20 @@ function applyEdit(map: MindMap, action: EditAction): MindMap {
       return updateText(map, action.id, action.text)
     case 'remove':
       return removeNode(map, action.id)
+    case 'removeMany':
+      return removeNodes(map, action.ids)
     case 'toggleCollapse':
       return toggleCollapse(map, action.id)
     case 'move':
       return moveNode(map, action.id, action.parentId, action.index)
     case 'moveTo':
       return moveNodeTo(map, action.id, action.targetId, action.position, action.side)
+    case 'moveMany':
+      return moveNodesTo(map, action.ids, action.targetId, action.position, action.side)
     case 'moveRoot':
       return moveRoot(map, action.id, action.x, action.y)
+    case 'moveRoots':
+      return moveRoots(map, action.ids, action.dx, action.dy)
     case 'addTableChild':
       return addTableChild(map, action.parentId, action.id)
     case 'expandAncestors':
@@ -149,6 +161,7 @@ export function useMindMap(initialMap: MindMap) {
     [],
   )
   const remove = useCallback((id: NodeId) => dispatch({ type: 'remove', id }), [])
+  const removeMany = useCallback((ids: NodeId[]) => dispatch({ type: 'removeMany', ids }), [])
   const toggle = useCallback((id: NodeId) => dispatch({ type: 'toggleCollapse', id }), [])
   const move = useCallback(
     (id: NodeId, parentId: NodeId, index?: number) =>
@@ -160,8 +173,17 @@ export function useMindMap(initialMap: MindMap) {
       dispatch({ type: 'moveTo', id, targetId, position, side }),
     [],
   )
+  const moveMany = useCallback(
+    (ids: NodeId[], targetId: NodeId, position: DropPosition, side?: Side) =>
+      dispatch({ type: 'moveMany', ids, targetId, position, side }),
+    [],
+  )
   const moveRootTo = useCallback(
     (id: NodeId, x: number, y: number) => dispatch({ type: 'moveRoot', id, x, y }),
+    [],
+  )
+  const moveRootsBy = useCallback(
+    (ids: NodeId[], dx: number, dy: number) => dispatch({ type: 'moveRoots', ids, dx, dy }),
     [],
   )
   const addTable = useCallback(
@@ -206,10 +228,13 @@ export function useMindMap(initialMap: MindMap) {
     addFloating,
     setText,
     remove,
+    removeMany,
     toggleCollapse: toggle,
     move,
     moveTo,
+    moveMany,
     moveRoot: moveRootTo,
+    moveRoots: moveRootsBy,
     addTableChild: addTable,
     addFloatingTable: addFloatingTableNode,
     expandAncestors: reveal,

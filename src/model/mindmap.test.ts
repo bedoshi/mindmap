@@ -15,13 +15,20 @@ import {
   insertTableRow,
   isDescendant,
   moveNode,
+  movableNodeIds,
   moveNodeTo,
+  moveNodesTo,
   moveRoot,
+  moveRoots,
   nodeToSelectAfterRemove,
+  nodeToSelectAfterRemoveNodes,
+  removableNodeIds,
   removeNode,
+  removeNodes,
   removeTableColumn,
   removeTableRow,
   toggleCollapse,
+  topLevelNodeIds,
   updateTableCell,
   updateText,
   visibleChildren,
@@ -552,5 +559,265 @@ describe('expandAncestors', () => {
     expect(expandAncestors(map, 'a')).toBe(map)
     expect(expandAncestors(map, map.rootId)).toBe(map)
     expect(expandAncestors(map, 'missing')).toBe(map)
+  })
+})
+
+describe('複数ノードの選択に対する操作', () => {
+  /** root の直下に a, b, c（右）、a の下に a1, a2、b の下に b1。フローティングの f も持つ */
+  function buildWideMap() {
+    let { map } = buildMap()
+    map = addChild(map, map.rootId, 'c', 'C')
+    map = addChild(map, 'b', 'b1', 'B1')
+    map = addFloatingRoot(map, 'f', 100, 100, 'F')
+    map = addChild(map, 'f', 'f1', 'F1')
+    return map
+  }
+
+  describe('topLevelNodeIds', () => {
+    it('子孫は祖先にまとめ、表示順（深さ優先）で返す', () => {
+      const map = buildWideMap()
+
+      expect(topLevelNodeIds(map, ['b1', 'a1', 'a', 'c'])).toEqual(['a', 'b1', 'c'])
+    })
+
+    it('存在しないノードと重複は除く', () => {
+      const map = buildWideMap()
+
+      expect(topLevelNodeIds(map, ['missing', 'a1', 'a1'])).toEqual(['a1'])
+    })
+
+    it('フローティングノードの部分木も扱う', () => {
+      const map = buildWideMap()
+
+      expect(topLevelNodeIds(map, ['f1', 'f', 'a'])).toEqual(['a', 'f'])
+    })
+  })
+
+  describe('removableNodeIds / movableNodeIds', () => {
+    it('削除の対象からはメインのルートだけを除く（フローティングノードは含む）', () => {
+      const map = buildWideMap()
+
+      expect(removableNodeIds(map, [map.rootId, 'a', 'f'])).toEqual(['a', 'f'])
+    })
+
+    it('移動の対象からはルート（メイン・フローティング）を除く', () => {
+      const map = buildWideMap()
+
+      expect(movableNodeIds(map, [map.rootId, 'f', 'a', 'b'])).toEqual(['a', 'b'])
+    })
+
+    it('移動では、ルートを除いたうえで子孫を祖先にまとめる', () => {
+      const map = buildWideMap()
+
+      // f はルートなので除かれ、その子 f1 は移動の対象として残る
+      expect(movableNodeIds(map, ['f', 'f1', 'a', 'a1'])).toEqual(['a', 'f1'])
+    })
+  })
+
+  describe('removeNodes', () => {
+    it('選択したノードを子孫ごとまとめて削除する', () => {
+      const map = buildWideMap()
+
+      const next = removeNodes(map, ['a', 'b1'])
+
+      expect(Object.keys(next.nodes).sort()).toEqual(['b', 'c', 'f', 'f1', map.rootId].sort())
+      expect(next.nodes[map.rootId].children).toEqual(['b', 'c'])
+      expect(next.nodes['b'].children).toEqual([])
+    })
+
+    it('祖先と子孫の両方が選ばれていても、問題なく削除できる', () => {
+      const map = buildWideMap()
+
+      const next = removeNodes(map, ['a1', 'a'])
+
+      expect(next.nodes).not.toHaveProperty('a')
+      expect(next.nodes).not.toHaveProperty('a1')
+      expect(next.nodes).not.toHaveProperty('a2')
+    })
+
+    it('メインのルートは削除せず、一緒に選ばれた他のノードは削除する', () => {
+      const map = buildWideMap()
+
+      const next = removeNodes(map, [map.rootId, 'c'])
+
+      expect(next.nodes).toHaveProperty(map.rootId)
+      expect(next.nodes).not.toHaveProperty('c')
+    })
+
+    it('フローティングノードも削除できる', () => {
+      const map = buildWideMap()
+
+      const next = removeNodes(map, ['f', 'c'])
+
+      expect(next.floatingRootIds).toEqual([])
+      expect(next.nodes).not.toHaveProperty('f1')
+    })
+
+    it('削除するものが無ければ同じ参照を返す', () => {
+      const map = buildWideMap()
+
+      expect(removeNodes(map, [])).toBe(map)
+      expect(removeNodes(map, [map.rootId])).toBe(map)
+      expect(removeNodes(map, ['missing'])).toBe(map)
+    })
+  })
+
+  describe('nodeToSelectAfterRemoveNodes', () => {
+    it('基準のノードの上の兄弟が残るなら、それを選ぶ', () => {
+      const map = buildWideMap()
+
+      expect(nodeToSelectAfterRemoveNodes(map, ['b', 'c'], 'c')).toBe('a')
+    })
+
+    it('上の兄弟も削除されるときは、削除されない下の兄弟を選ぶ', () => {
+      const map = buildWideMap()
+
+      expect(nodeToSelectAfterRemoveNodes(map, ['a', 'b'], 'b')).toBe('c')
+    })
+
+    it('兄弟がすべて削除されるときは親を選ぶ', () => {
+      const map = buildWideMap()
+
+      expect(nodeToSelectAfterRemoveNodes(map, ['a1', 'a2'], 'a2')).toBe('a')
+    })
+
+    it('親も削除されるときは、削除されない祖先を選ぶ', () => {
+      const map = buildWideMap()
+
+      expect(nodeToSelectAfterRemoveNodes(map, ['a', 'a1', 'b', 'c'], 'a1')).toBe(map.rootId)
+    })
+
+    it('1 つだけの削除は nodeToSelectAfterRemove と同じ結果になる', () => {
+      const map = buildWideMap()
+
+      for (const id of ['a', 'b', 'c', 'a1', 'a2', 'b1', 'f1']) {
+        expect(nodeToSelectAfterRemoveNodes(map, [id], id)).toBe(nodeToSelectAfterRemove(map, id))
+      }
+    })
+
+    it('基準のノードが削除されなければ、そのまま返す', () => {
+      const map = buildWideMap()
+
+      expect(nodeToSelectAfterRemoveNodes(map, [map.rootId, 'a'], map.rootId)).toBe(map.rootId)
+    })
+
+    it('削除するフローティングノードが基準のときは、メインのルートを選ぶ', () => {
+      const map = buildWideMap()
+
+      expect(nodeToSelectAfterRemoveNodes(map, ['f'], 'f')).toBe(map.rootId)
+    })
+  })
+
+  describe('moveNodesTo', () => {
+    it('子として移動すると、表示順のまま末尾に並ぶ', () => {
+      const map = buildWideMap()
+
+      // 選んだ順（c, a）ではなく表示順（a, c）で並ぶ
+      const next = moveNodesTo(map, ['c', 'a'], 'b', 'child')
+
+      expect(next.nodes['b'].children).toEqual(['b1', 'a', 'c'])
+      expect(next.nodes['a'].parentId).toBe('b')
+      expect(next.nodes[map.rootId].children).toEqual(['b'])
+    })
+
+    it('前の兄弟として移動すると、ドロップ先の直前に連続して置かれる', () => {
+      const map = buildWideMap()
+
+      const next = moveNodesTo(map, ['a1', 'a2'], 'c', 'before')
+
+      expect(next.nodes[map.rootId].children).toEqual(['a', 'b', 'a1', 'a2', 'c'])
+    })
+
+    it('後ろの兄弟として移動すると、ドロップ先の直後に表示順のまま連続して置かれる', () => {
+      const map = buildWideMap()
+
+      const next = moveNodesTo(map, ['a2', 'a1'], 'a', 'after')
+
+      expect(next.nodes[map.rootId].children).toEqual(['a', 'a1', 'a2', 'b', 'c'])
+      expect(next.nodes['a'].children).toEqual([])
+    })
+
+    it('子孫は祖先と一緒に動き、個別には動かさない', () => {
+      const map = buildWideMap()
+
+      const next = moveNodesTo(map, ['a', 'a1'], 'b', 'child')
+
+      expect(next.nodes['b'].children).toEqual(['b1', 'a'])
+      expect(next.nodes['a'].children).toEqual(['a1', 'a2'])
+    })
+
+    it('ドロップ先が移動するノード自身のときは何もしない', () => {
+      const map = buildWideMap()
+
+      expect(moveNodesTo(map, ['a', 'b'], 'a', 'child')).toBe(map)
+      expect(moveNodesTo(map, ['a', 'b'], 'b', 'before')).toBe(map)
+    })
+
+    it('ドロップ先が移動するノードの子孫のときは何もしない', () => {
+      const map = buildWideMap()
+
+      expect(moveNodesTo(map, ['c', 'a'], 'a1', 'child')).toBe(map)
+    })
+
+    it('ルートは移動の対象にしない', () => {
+      const map = buildWideMap()
+
+      expect(moveNodesTo(map, ['f', map.rootId], 'a', 'child')).toBe(map)
+
+      const next = moveNodesTo(map, ['f', 'c'], 'a', 'child')
+      expect(next.nodes['a'].children).toEqual(['a1', 'a2', 'c'])
+      expect(next.floatingRootIds).toEqual(['f'])
+    })
+
+    it('ルートへ移動するとき、側を指定できる', () => {
+      const map = buildWideMap()
+
+      const next = moveNodesTo(map, ['a1', 'b1'], map.rootId, 'child', 'left')
+
+      expect(next.nodes['a1']).toMatchObject({ parentId: map.rootId, side: 'left' })
+      expect(next.nodes['b1']).toMatchObject({ parentId: map.rootId, side: 'left' })
+    })
+
+    it('移動するものが無い・ドロップ先が無いときは同じ参照を返す', () => {
+      const map = buildWideMap()
+
+      expect(moveNodesTo(map, [], 'a', 'child')).toBe(map)
+      expect(moveNodesTo(map, ['b'], 'missing', 'child')).toBe(map)
+    })
+
+    it('1 つだけの移動は moveNodeTo と同じ結果になる', () => {
+      const map = buildWideMap()
+
+      expect(moveNodesTo(map, ['a1'], 'c', 'after')).toEqual(moveNodeTo(map, 'a1', 'c', 'after'))
+    })
+  })
+
+  describe('moveRoots', () => {
+    it('選択したルートを同じ量だけ動かす', () => {
+      let map = buildWideMap()
+      map = moveRoot(map, map.rootId, 10, 20)
+
+      const next = moveRoots(map, [map.rootId, 'f'], 5, -5)
+
+      expect(next.nodes[map.rootId]).toMatchObject({ x: 15, y: 15 })
+      expect(next.nodes['f']).toMatchObject({ x: 105, y: 95 })
+    })
+
+    it('ルート以外は動かさない', () => {
+      const map = buildWideMap()
+
+      const next = moveRoots(map, ['a', 'f'], 5, 5)
+
+      expect(next.nodes['a']).toBe(map.nodes['a'])
+      expect(next.nodes['f']).toMatchObject({ x: 105, y: 105 })
+    })
+
+    it('動かす量が 0 や動かすルートが無いときは同じ参照を返す', () => {
+      const map = buildWideMap()
+
+      expect(moveRoots(map, ['f'], 0, 0)).toBe(map)
+      expect(moveRoots(map, ['a'], 5, 5)).toBe(map)
+      expect(moveRoots(map, [], 5, 5)).toBe(map)
+    })
   })
 })

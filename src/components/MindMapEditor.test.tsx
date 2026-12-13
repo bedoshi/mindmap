@@ -613,4 +613,228 @@ describe('MindMapEditor', () => {
       expect(screen.getByRole('textbox', { name: 'マップ内を検索' })).toHaveValue('')
     })
   })
+
+  describe('複数ノードの選択', () => {
+    /** 中心の直下に A・B・C、A の下に A1 を持つマップ */
+    function multiMap() {
+      const base = createMindMap('中心')
+      let map = addChild(base, base.rootId, 'a', 'A')
+      map = addChild(map, base.rootId, 'b', 'B')
+      map = addChild(map, base.rootId, 'c', 'C')
+      map = addChild(map, 'a', 'a1', 'A1')
+      return map
+    }
+
+    const nodeOf = (text: string) => screen.getByText(text).closest<HTMLElement>('[data-node-id]')!
+
+    /** Ctrl を押しながらクリックする */
+    async function ctrlClick(user: ReturnType<typeof userEvent.setup>, text: string) {
+      await user.keyboard('{Control>}')
+      await user.click(screen.getByText(text))
+      await user.keyboard('{/Control}')
+    }
+
+    it('Ctrl+クリックで選択に追加でき、追加したノードがすべて選択表示になる', async () => {
+      const user = userEvent.setup()
+      renderEditor(multiMap())
+
+      await user.click(screen.getByText('A'))
+      await ctrlClick(user, 'B')
+
+      expect(nodeOf('A')).toHaveClass('selected')
+      expect(nodeOf('B')).toHaveClass('selected')
+      expect(nodeOf('C')).not.toHaveClass('selected')
+    })
+
+    it('選択済みのノードを Ctrl+クリックすると、選択から外れる', async () => {
+      const user = userEvent.setup()
+      renderEditor(multiMap())
+      await user.click(screen.getByText('A'))
+      await ctrlClick(user, 'B')
+
+      await ctrlClick(user, 'A')
+
+      expect(nodeOf('A')).not.toHaveClass('selected')
+      expect(nodeOf('B')).toHaveClass('selected')
+    })
+
+    it('修飾キー無しでクリックすると、そのノード 1 つだけの選択に戻る', async () => {
+      const user = userEvent.setup()
+      renderEditor(multiMap())
+      await user.click(screen.getByText('A'))
+      await ctrlClick(user, 'B')
+
+      await user.click(screen.getByText('C'))
+
+      expect(nodeOf('A')).not.toHaveClass('selected')
+      expect(nodeOf('B')).not.toHaveClass('selected')
+      expect(nodeOf('C')).toHaveClass('selected')
+    })
+
+    it('複数選択中に、選択済みのノードをクリックすると、そのノード 1 つだけの選択に戻る', async () => {
+      const user = userEvent.setup()
+      renderEditor(multiMap())
+      await user.click(screen.getByText('A'))
+      await ctrlClick(user, 'B')
+
+      await user.click(screen.getByText('A'))
+
+      expect(nodeOf('A')).toHaveClass('selected')
+      expect(nodeOf('B')).not.toHaveClass('selected')
+    })
+
+    it('Esc で選択をすべて解除する', async () => {
+      const user = userEvent.setup()
+      renderEditor(multiMap())
+      await user.click(screen.getByText('A'))
+      await ctrlClick(user, 'B')
+
+      await user.keyboard('{Escape}')
+
+      expect(nodeOf('A')).not.toHaveClass('selected')
+      expect(nodeOf('B')).not.toHaveClass('selected')
+    })
+
+    it('Ctrl+クリックを素早く 2 回しても、編集は始まらない', async () => {
+      const user = userEvent.setup()
+      renderEditor(multiMap())
+      await user.click(screen.getByText('A'))
+
+      await ctrlClick(user, 'B')
+      await ctrlClick(user, 'B')
+
+      expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
+    })
+
+    it('Delete で選択中のノードをまとめて削除し、基準のノードの隣が選択される', async () => {
+      const user = userEvent.setup()
+      renderEditor(multiMap())
+      await user.click(screen.getByText('A'))
+      await ctrlClick(user, 'C')
+
+      await user.keyboard('{Delete}')
+
+      expect(screen.queryByText('A')).not.toBeInTheDocument()
+      expect(screen.queryByText('A1')).not.toBeInTheDocument()
+      expect(screen.queryByText('C')).not.toBeInTheDocument()
+      expect(nodeOf('B')).toHaveClass('selected')
+    })
+
+    it('ツールバーの削除でもまとめて削除でき、Undo 1 回で元に戻る', async () => {
+      const user = userEvent.setup()
+      renderEditor(multiMap())
+      await user.click(screen.getByText('A'))
+      await ctrlClick(user, 'B')
+
+      await user.click(screen.getByRole('button', { name: '削除' }))
+      expect(screen.queryByText('A')).not.toBeInTheDocument()
+      expect(screen.queryByText('B')).not.toBeInTheDocument()
+
+      await user.keyboard('{Control>}z{/Control}')
+
+      expect(screen.getByText('A')).toBeInTheDocument()
+      expect(screen.getByText('B')).toBeInTheDocument()
+    })
+
+    it('メインのルートが一緒に選ばれていても、他のノードだけが削除される', async () => {
+      const user = userEvent.setup()
+      renderEditor(multiMap())
+      await user.click(screen.getByText('中心'))
+      await ctrlClick(user, 'B')
+
+      await user.keyboard('{Delete}')
+
+      expect(screen.getByText('中心')).toBeInTheDocument()
+      expect(screen.queryByText('B')).not.toBeInTheDocument()
+    })
+
+    it('メインのルートだけを選択しているときは、削除ボタンが無効のまま', () => {
+      renderEditor(multiMap())
+
+      expect(screen.getByRole('button', { name: '削除' })).toBeDisabled()
+    })
+
+    it('複数選択中に Tab を押すと、基準のノード（最後に選んだノード）の子を追加し、選択は 1 つに戻る', async () => {
+      const user = userEvent.setup()
+      renderEditor(multiMap())
+      await user.click(screen.getByText('A'))
+      await ctrlClick(user, 'B')
+
+      await user.keyboard('{Tab}')
+      await user.type(screen.getByRole('textbox'), 'B の子{Enter}')
+
+      expect(nodeOf('B の子')).toHaveClass('selected')
+      expect(nodeOf('A')).not.toHaveClass('selected')
+      expect(nodeOf('B')).not.toHaveClass('selected')
+    })
+
+    it('複数選択中に矢印キーを押すと、基準のノードからの移動先 1 つだけの選択になる', async () => {
+      const user = userEvent.setup()
+      renderEditor(multiMap())
+      await user.click(screen.getByText('B'))
+      await ctrlClick(user, 'C')
+
+      // 基準は最後に選んだ C。右側の 1 つ上の兄弟 A に移る
+      await user.keyboard('{ArrowUp}')
+
+      expect(nodeOf('A')).toHaveClass('selected')
+      expect(nodeOf('B')).not.toHaveClass('selected')
+      expect(nodeOf('C')).not.toHaveClass('selected')
+    })
+
+    it('選択中のノードを右クリックすると、選択を保ったまま一括削除のメニューだけが出る', async () => {
+      const user = userEvent.setup()
+      renderEditor(multiMap())
+      await user.click(screen.getByText('A'))
+      await ctrlClick(user, 'B')
+
+      await user.pointer({ keys: '[MouseRight]', target: screen.getByText('A') })
+
+      expect(nodeOf('B')).toHaveClass('selected')
+      expect(screen.getAllByRole('menuitem')).toHaveLength(1)
+      await user.click(screen.getByRole('menuitem', { name: '選択したノードを削除（2 個）' }))
+      expect(screen.queryByText('A')).not.toBeInTheDocument()
+      expect(screen.queryByText('B')).not.toBeInTheDocument()
+    })
+
+    it('選択されていないノードを右クリックすると、そのノードだけの選択になり、通常のメニューが出る', async () => {
+      const user = userEvent.setup()
+      renderEditor(multiMap())
+      await user.click(screen.getByText('A'))
+      await ctrlClick(user, 'B')
+
+      await user.pointer({ keys: '[MouseRight]', target: screen.getByText('C') })
+
+      expect(nodeOf('A')).not.toHaveClass('selected')
+      expect(nodeOf('C')).toHaveClass('selected')
+      expect(screen.getByRole('menuitem', { name: '子ノードを追加' })).toBeInTheDocument()
+    })
+
+    it('祖先と子孫の両方を選んで削除しても、削除の個数は祖先だけを数える', async () => {
+      const user = userEvent.setup()
+      renderEditor(multiMap())
+      await user.click(screen.getByText('A'))
+      await ctrlClick(user, 'A1')
+
+      await user.pointer({ keys: '[MouseRight]', target: screen.getByText('A1') })
+
+      expect(
+        screen.getByRole('menuitem', { name: '選択したノードを削除（1 個）' }),
+      ).toBeInTheDocument()
+    })
+
+    it('折りたたみで隠れたノードは選択から外れ、展開しても選択には戻らない', async () => {
+      const user = userEvent.setup()
+      renderEditor(multiMap())
+      await user.click(screen.getByText('A1'))
+      await ctrlClick(user, 'B')
+
+      await user.click(within(nodeOf('A')).getByTitle('折りたたむ'))
+      expect(nodeOf('B')).toHaveClass('selected')
+
+      await user.click(within(nodeOf('A')).getByTitle('展開する'))
+      expect(nodeOf('A1')).not.toHaveClass('selected')
+      expect(nodeOf('B')).toHaveClass('selected')
+    })
+  })
 })

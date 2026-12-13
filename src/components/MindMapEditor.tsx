@@ -14,12 +14,15 @@ import type { MapLibrary } from '../hooks/useMapLibrary'
 import { useMindMap } from '../hooks/useMindMap'
 import { computeLayout } from '../model/layout'
 import {
+  collectSubtree,
   countSubtree,
   expandAncestors,
-  moveNodeTo,
-  moveRoot,
+  movableNodeIds,
+  moveNodesTo,
+  moveRoots,
   newId,
-  nodeToSelectAfterRemove,
+  nodeToSelectAfterRemoveNodes,
+  removableNodeIds,
   updateTableCell,
   updateText,
   visibleChildren,
@@ -81,23 +84,42 @@ interface SearchState {
 
 type DragState =
   | { kind: 'pan'; startX: number; startY: number; viewX: number; viewY: number }
-  | { kind: 'node'; id: NodeId; startX: number; startY: number; moved: boolean }
+  | {
+      kind: 'node'
+      id: NodeId
+      /** 一緒に移動する（選択中の）ノード。ドラッグしたノードが選択されていなければ、そのノードだけ */
+      ids: NodeId[]
+      startX: number
+      startY: number
+      moved: boolean
+      /** ドラッグせずにボタンを離したとき、選択をこのノード 1 つに絞る（複数選択中の選択済みノードを押したとき） */
+      collapseTo: NodeId | null
+    }
   | {
       kind: 'root'
       id: NodeId
+      /** 一緒に移動する（選択中の）ルート。ドラッグしたルートが選択されていなければ、そのルートだけ */
+      ids: NodeId[]
       startX: number
       startY: number
-      /** ドラッグ開始時のルート中心座標 */
-      originX: number
-      originY: number
       moved: boolean
+      collapseTo: NodeId | null
     }
 
-/** ルート（メイン・フローティング）を移動している間の仮の中心座標 */
+/** ルート（メイン・フローティング）を移動している間の仮の移動量（ids のルートをそれぞれ dx, dy だけ動かす） */
 interface RootMoveVisual {
-  id: NodeId
-  x: number
-  y: number
+  ids: NodeId[]
+  dx: number
+  dy: number
+}
+
+/**
+ * 選択中のノード。ids は選択中のすべてのノード（クリックした順）、anchor は基準のノード（最後に選んだノード）。
+ * 矢印キーの移動や編集など、1 つのノードを対象にする操作は anchor に対して行う
+ */
+interface Selection {
+  ids: NodeId[]
+  anchor: NodeId | null
 }
 
 /** ドラッグ中のノードのドロップ先 */
@@ -110,11 +132,20 @@ interface DropTarget {
 }
 
 interface NodeDragVisual {
+  /** ドラッグしているノード */
   id: NodeId
+  /** 一緒に移動するノード（子孫は祖先にまとめた、ルート以外のノード） */
+  ids: NodeId[]
   x: number
   y: number
   /** 移動できる（位置か側が変わる）ドロップ先。無ければ null */
   target: DropTarget | null
+}
+
+/** Ctrl+クリック（macOS は Cmd+クリック。macOS の Ctrl+クリックは右クリック扱いなので除く）か */
+function isToggleSelectClick(e: { ctrlKey: boolean; metaKey: boolean }): boolean {
+  const isMac = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform)
+  return isMac ? e.metaKey : e.ctrlKey || e.metaKey
 }
 
 /** ノードの上端・下端からこの割合の範囲にドロップすると、子ではなく前・後ろの兄弟として置く */
@@ -168,7 +199,7 @@ export function MindMapEditor({ initialMap, library }: Props) {
   const keepFocusRef = useRef(false)
   const lastTapRef = useRef<{ id: NodeId | null; time: number; x: number; y: number } | null>(null)
 
-  const [selectedId, setSelectedId] = useState<NodeId | null>(map.rootId)
+  const [selection, setSelection] = useState<Selection>({ ids: [map.rootId], anchor: map.rootId })
   const [edit, setEdit] = useState<EditState | null>(null)
   const [view, setView] = useState<View>({ x: 0, y: 0, zoom: 1 })
   const [nodeDrag, setNodeDrag] = useState<NodeDragVisual | null>(null)
@@ -179,10 +210,22 @@ export function MindMapEditor({ initialMap, library }: Props) {
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
   const [search, setSearch] = useState<SearchState | null>(null)
 
-  // 選択中のノードが（Undo や新規作成で）消えた場合はルートを選択扱いにする。
-  // 編集中のノードが消えた場合は編集を終了したものとして扱う。
-  const selected =
-    selectedId === null ? null : map.nodes[selectedId] ? selectedId : map.rootId
+  /**
+   * 選択を 1 つのノード（または解除）に絞る。関数で渡すと、現在の基準のノードから次の基準を決める
+   * （同じノードのままなら、複数選択もそのまま保つ）
+   */
+  const setSelectedId = useCallback(
+    (value: NodeId | null | ((current: NodeId | null) => NodeId | null)) => {
+      setSelection((s) => {
+        const next = typeof value === 'function' ? value(s.anchor) : value
+        if (typeof value === 'function' && next === s.anchor) return s
+        return { ids: next === null ? [] : [next], anchor: next }
+      })
+    },
+    [],
+  )
+
+  // 編集中のノードが（Undo や新規作成で）消えた場合は編集を終了したものとして扱う。
   const editing = edit !== null && map.nodes[edit.id] ? edit : null
   // 編集中のセルが（Undo や行・列の削除で）無くなった場合は編集を終了したものとして扱う
   const editingCell =
@@ -202,9 +245,28 @@ export function MindMapEditor({ initialMap, library }: Props) {
       const { id, row, column, draft } = editingCell
       displayMap = updateTableCell(displayMap, id, row, column, draft)
     }
-    if (rootMove) displayMap = moveRoot(displayMap, rootMove.id, rootMove.x, rootMove.y)
+    if (rootMove) displayMap = moveRoots(displayMap, rootMove.ids, rootMove.dx, rootMove.dy)
     return computeLayout(displayMap)
   }, [map, editing, editingCell, rootMove])
+
+  // 選択中のノードが（Undo や削除で）消えた場合、複数選択ではそのノードを選択から外す
+  // （折りたたみで隠れたノードも外す）。単一選択でノードが消えた場合はルートを選択扱いにする。
+  const selectedIds = useMemo((): NodeId[] => {
+    if (selection.ids.length === 0) return []
+    const visible = selection.ids.filter((id) => layout.nodes[id])
+    if (visible.length >= 2) return visible
+    if (selection.ids.length === 1) {
+      return [map.nodes[selection.ids[0]] ? selection.ids[0] : map.rootId]
+    }
+    return [visible[0] ?? map.rootId]
+  }, [selection, layout, map])
+  const selected: NodeId | null =
+    selectedIds.length === 0
+      ? null
+      : selection.anchor !== null && selectedIds.includes(selection.anchor)
+        ? selection.anchor
+        : selectedIds[selectedIds.length - 1]
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds])
 
   // ---- 検索 ----
 
@@ -237,7 +299,7 @@ export function MindMapEditor({ initialMap, library }: Props) {
         y: el.clientHeight / 2 - (target.y + target.height / 2) * v.zoom,
       }))
     },
-    [map, store],
+    [map, store, setSelectedId],
   )
 
   const openSearch = useCallback(() => {
@@ -292,7 +354,7 @@ export function MindMapEditor({ initialMap, library }: Props) {
       setEdit(null)
       setCellEdit({ id, row, column, draft: text })
     },
-    [map],
+    [map, setSelectedId],
   )
 
   /**
@@ -310,7 +372,7 @@ export function MindMapEditor({ initialMap, library }: Props) {
       setSelectedId(id)
       setEdit({ id, draft: initialText ?? node.text, selectAll: initialText === undefined })
     },
-    [map, startCellEdit],
+    [map, startCellEdit, setSelectedId],
   )
 
   /** 確定する。blur が遅れて届いたとき別のセルを確定しないよう、対象のセル位置を照合する */
@@ -358,7 +420,7 @@ export function MindMapEditor({ initialMap, library }: Props) {
       setSelectedId((current) => (current === id ? (node.parentId ?? map.rootId) : current))
       return true
     },
-    [map, store],
+    [map, store, setSelectedId],
   )
 
   const commitEdit = useCallback(() => {
@@ -378,7 +440,7 @@ export function MindMapEditor({ initialMap, library }: Props) {
       }
     }
     store.setText(editing.id, text)
-  }, [editing, map, store])
+  }, [editing, map, store, setSelectedId])
 
   const cancelEdit = useCallback(() => {
     if (!editing) return
@@ -395,7 +457,7 @@ export function MindMapEditor({ initialMap, library }: Props) {
       setSelectedId(id)
       setEdit({ id, draft: '', selectAll: false })
     },
-    [store],
+    [store, setSelectedId],
   )
 
   /** parentId の子にテーブルノードを追加し、先頭のセルを編集状態にする */
@@ -407,7 +469,7 @@ export function MindMapEditor({ initialMap, library }: Props) {
       setEdit(null)
       setCellEdit({ id, row: 0, column: 0, draft: '' })
     },
-    [store],
+    [store, setSelectedId],
   )
 
   /** (x, y) を中心とするフローティングノードを作り、すぐ編集状態にする */
@@ -418,7 +480,7 @@ export function MindMapEditor({ initialMap, library }: Props) {
       setSelectedId(id)
       setEdit({ id, draft: '', selectAll: false })
     },
-    [store],
+    [store, setSelectedId],
   )
 
   /** (x, y) を中心とするテーブルのフローティングノードを作り、先頭のセルを編集状態にする */
@@ -430,7 +492,7 @@ export function MindMapEditor({ initialMap, library }: Props) {
       setEdit(null)
       setCellEdit({ id, row: 0, column: 0, draft: '' })
     },
-    [store],
+    [store, setSelectedId],
   )
 
   const addSibling = useCallback(
@@ -440,17 +502,16 @@ export function MindMapEditor({ initialMap, library }: Props) {
       setSelectedId(id)
       setEdit({ id, draft: '', selectAll: false })
     },
-    [store],
+    [store, setSelectedId],
   )
 
+  /** 選択中のノードを子孫ごとまとめて削除する（メインのルートは除く）。Undo は 1 回分 */
   const removeSelected = useCallback(() => {
-    if (selected === null) return
-    const node = map.nodes[selected]
-    if (selected === map.rootId) return
-    const next = nodeToSelectAfterRemove(map, selected) ?? node.parentId ?? map.rootId
-    store.remove(selected)
+    if (selected === null || removableNodeIds(map, selectedIds).length === 0) return
+    const next = nodeToSelectAfterRemoveNodes(map, selectedIds, selected)
+    store.removeMany(selectedIds)
     setSelectedId(next)
-  }, [map, selected, store])
+  }, [map, selected, selectedIds, store, setSelectedId])
 
   const commitAndAddChild = useCallback(() => {
     if (!editing) return
@@ -685,7 +746,9 @@ export function MindMapEditor({ initialMap, library }: Props) {
         case 'ArrowRight': {
           e.preventDefault()
           const next = navigate(e.key)
+          // 移動先が無くても、複数選択中は基準のノード 1 つの選択に戻す
           if (next) setSelectedId(next)
+          else if (selectedIds.length > 1) setSelectedId(selected)
           return
         }
         default:
@@ -708,6 +771,8 @@ export function MindMapEditor({ initialMap, library }: Props) {
     search,
     openSearch,
     selected,
+    selectedIds,
+    setSelectedId,
     store,
     addChild,
     addSibling,
@@ -721,6 +786,30 @@ export function MindMapEditor({ initialMap, library }: Props) {
 
   // ---- ポインタ操作（パン・ノードのドラッグ） ----
 
+  /** 折りたたむ（展開する）。折りたたんで隠れるノードは、複数選択から外す */
+  const toggleCollapse = (id: NodeId) => {
+    if (!map.nodes[id]?.collapsed && selectedIds.length > 1) {
+      const hidden = new Set(collectSubtree(map, id).slice(1))
+      const ids = selectedIds.filter((s) => !hidden.has(s))
+      if (ids.length !== selectedIds.length) {
+        const anchor = selected !== null && ids.includes(selected) ? selected : (ids.at(-1) ?? null)
+        setSelection({ ids, anchor })
+      }
+    }
+    store.toggleCollapse(id)
+  }
+
+  /** Ctrl+クリックしたノードを選択に追加する（選択済みなら選択から外す） */
+  const toggleSelection = (id: NodeId) => {
+    if (selectedIdSet.has(id)) {
+      const ids = selectedIds.filter((s) => s !== id)
+      const anchor = selected !== null && ids.includes(selected) ? selected : (ids.at(-1) ?? null)
+      setSelection({ ids, anchor })
+    } else {
+      setSelection({ ids: [...selectedIds, id], anchor: id })
+    }
+  }
+
   const handlePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return
     const target = e.target as HTMLElement
@@ -729,6 +818,12 @@ export function MindMapEditor({ initialMap, library }: Props) {
     if (nodeEl) {
       const id = nodeEl.dataset.nodeId!
       if (editing?.id === id) return
+      // Ctrl+クリック（macOS は Cmd+クリック）は選択への追加・解除だけを行う（ダブルクリックの判定もドラッグも始めない）
+      if (isToggleSelectClick(e)) {
+        lastTapRef.current = null
+        toggleSelection(id)
+        return
+      }
       // ポインタキャプチャ中は dblclick がノードに届かないため、ダブルクリックは自前で判定する
       const last = lastTapRef.current
       const now = e.timeStamp
@@ -742,20 +837,27 @@ export function MindMapEditor({ initialMap, library }: Props) {
         return
       }
       lastTapRef.current = { id, time: now, x: e.clientX, y: e.clientY }
-      setSelectedId(id)
-      const node = map.nodes[id]
+      // 複数選択中の選択済みノードを押したときは、選択を保ったままドラッグできるようにする
+      // （ドラッグせずに離したときは、そのノード 1 つの選択に戻す）
+      const keepSelection = selectedIds.length > 1 && selectedIdSet.has(id)
+      if (keepSelection) setSelection({ ids: selectedIds, anchor: id })
+      else setSelectedId(id)
+      const dragged = keepSelection ? selectedIds : [id]
+      const startX = e.clientX
+      const startY = e.clientY
+      const collapseTo = keepSelection ? id : null
       dragRef.current =
-        node?.parentId === null
+        map.nodes[id]?.parentId === null
           ? {
               kind: 'root',
               id,
-              startX: e.clientX,
-              startY: e.clientY,
-              originX: node.x ?? 0,
-              originY: node.y ?? 0,
+              ids: dragged.filter((d) => map.nodes[d]?.parentId === null),
+              startX,
+              startY,
               moved: false,
+              collapseTo,
             }
-          : { kind: 'node', id, startX: e.clientX, startY: e.clientY, moved: false }
+          : { kind: 'node', id, ids: dragged, startX, startY, moved: false, collapseTo }
     } else {
       // 余白のダブルクリックで、その位置にフローティングノードを作る
       const last = lastTapRef.current
@@ -807,9 +909,9 @@ export function MindMapEditor({ initialMap, library }: Props) {
         drag.moved = true
       }
       setRootMove({
-        id: drag.id,
-        x: drag.originX + (e.clientX - drag.startX) / view.zoom,
-        y: drag.originY + (e.clientY - drag.startY) / view.zoom,
+        ids: drag.ids,
+        dx: (e.clientX - drag.startX) / view.zoom,
+        dy: (e.clientY - drag.startY) / view.zoom,
       })
       return
     }
@@ -836,10 +938,11 @@ export function MindMapEditor({ initialMap, library }: Props) {
         target = { id: targetId, position }
       }
       // 自分自身・子孫へのドロップや、位置も側も変わらないドロップは無効にする
-      if (moveNodeTo(map, drag.id, target.id, target.position, target.side) === map) target = null
+      if (moveNodesTo(map, drag.ids, target.id, target.position, target.side) === map) target = null
     }
     setNodeDrag({
       id: drag.id,
+      ids: movableNodeIds(map, drag.ids),
       x: e.clientX - rect.left,
       y: e.clientY - rect.top,
       target,
@@ -870,7 +973,8 @@ export function MindMapEditor({ initialMap, library }: Props) {
     e.preventDefault()
     const id = target.closest<HTMLElement>('[data-node-id]')?.dataset.nodeId
     if (id && map.nodes[id]) {
-      setSelectedId(id)
+      // 複数選択中の選択済みノードを右クリックしたときは、選択を保ったまま一括操作のメニューを出す
+      if (!(selectedIds.length > 1 && selectedIdSet.has(id))) setSelectedId(id)
       setContextMenu({ kind: 'node', x: e.clientX, y: e.clientY, id, cell: cellAt(target) })
       return
     }
@@ -900,10 +1004,14 @@ export function MindMapEditor({ initialMap, library }: Props) {
     }
     if (drag?.kind === 'node' && drag.moved && nodeDrag?.target) {
       const { id, position, side } = nodeDrag.target
-      store.moveTo(drag.id, id, position, side)
+      store.moveMany(drag.ids, id, position, side)
     }
     if (drag?.kind === 'root' && drag.moved && rootMove) {
-      store.moveRoot(drag.id, Math.round(rootMove.x), Math.round(rootMove.y))
+      store.moveRoots(drag.ids, Math.round(rootMove.dx), Math.round(rootMove.dy))
+    }
+    // 複数選択中の選択済みノードをドラッグせずに離したときは、そのノード 1 つの選択に戻す
+    if ((drag?.kind === 'node' || drag?.kind === 'root') && !drag.moved && drag.collapseTo) {
+      setSelectedId(drag.collapseTo)
     }
     setNodeDrag(null)
     setRootMove(null)
@@ -923,6 +1031,17 @@ export function MindMapEditor({ initialMap, library }: Props) {
     }
     const { id } = target
     const node = map.nodes[id]
+    if (selectedIds.length > 1 && selectedIdSet.has(id)) {
+      const count = removableNodeIds(map, selectedIds).length
+      return [
+        {
+          kind: 'item',
+          label: `選択したノードを削除（${count} 個）`,
+          disabled: count === 0,
+          onSelect: removeSelected,
+        },
+      ]
+    }
     const items: ContextMenuItem[] = [
       { kind: 'item', label: '子ノードを追加', onSelect: () => addChild(id) },
       { kind: 'item', label: '子にテーブルを追加', onSelect: () => addTableChild(id) },
@@ -965,9 +1084,8 @@ export function MindMapEditor({ initialMap, library }: Props) {
         label: node.table ? 'テーブルを削除' : 'ノードを削除',
         disabled: id === map.rootId,
         onSelect: () => {
-          const next = nodeToSelectAfterRemove(map, id) ?? node.parentId ?? map.rootId
           store.remove(id)
-          setSelectedId(next)
+          setSelectedId(nodeToSelectAfterRemoveNodes(map, [id], id))
         },
       },
     )
@@ -976,14 +1094,13 @@ export function MindMapEditor({ initialMap, library }: Props) {
 
   // ---- 描画 ----
 
-  const selectedNode = selected !== null ? map.nodes[selected] : null
   const draggedNode = nodeDrag ? map.nodes[nodeDrag.id] : null
 
   return (
     <div className="editor">
       <Toolbar
         hasSelection={selected !== null}
-        canDelete={selectedNode !== null && selected !== map.rootId}
+        canDelete={removableNodeIds(map, selectedIds).length > 0}
         canUndo={store.canUndo}
         canRedo={store.canRedo}
         zoom={view.zoom}
@@ -1070,10 +1187,10 @@ export function MindMapEditor({ initialMap, library }: Props) {
                 key={node.id}
                 node={node}
                 layout={nodeLayout}
-                selected={selected === node.id}
+                selected={selectedIdSet.has(node.id)}
                 draft={editing?.id === node.id ? editing.draft : null}
                 selectAllOnFocus={editing?.id === node.id ? editing.selectAll : false}
-                dragging={nodeDrag?.id === node.id}
+                dragging={nodeDrag?.ids.includes(node.id) ?? false}
                 dropIndicator={dropIndicatorOf(nodeDrag?.target ?? null, node.id)}
                 hiddenCount={countSubtree(map, node.id) - 1}
                 searchQuery={searchQuery}
@@ -1084,7 +1201,7 @@ export function MindMapEditor({ initialMap, library }: Props) {
                 onCommit={commitEdit}
                 onCancel={cancelEdit}
                 onTabFromEdit={commitAndAddChild}
-                onToggleCollapse={() => store.toggleCollapse(node.id)}
+                onToggleCollapse={() => toggleCollapse(node.id)}
                 cellEdit={editingCell?.id === node.id ? editingCell : null}
                 onCellDraftChange={(text) =>
                   setCellEdit((current) =>
@@ -1100,7 +1217,11 @@ export function MindMapEditor({ initialMap, library }: Props) {
         </div>
         {nodeDrag && draggedNode && (
           <div className="drag-ghost" style={{ left: nodeDrag.x, top: nodeDrag.y }}>
-            {draggedNode.table ? '（テーブル）' : draggedNode.text || '（空）'}
+            {nodeDrag.ids.length > 1
+              ? `${nodeDrag.ids.length} 個のノード`
+              : draggedNode.table
+                ? '（テーブル）'
+                : draggedNode.text || '（空）'}
           </div>
         )}
       </div>
@@ -1108,7 +1229,7 @@ export function MindMapEditor({ initialMap, library }: Props) {
         <ContextMenu x={menu.x} y={menu.y} items={contextMenuItems(menu)} onClose={closeContextMenu} />
       )}
       <div className="help">
-        Tab: 子を追加 / Enter: 兄弟を追加 / Delete: 削除 / F2・ダブルクリック: 編集 / 矢印キー: 移動 /
+        Tab: 子を追加 / Enter: 兄弟を追加 / Delete: 削除 / Ctrl+クリック: 複数選択 / F2・ダブルクリック: 編集 / 矢印キー: 移動 /
         ドラッグ: 付け替え（中央へ）・並び替え（上端 / 下端へ）・ルートの移動 / 余白をダブルクリック: フローティングノード / ホイール: スクロール / Ctrl+ホイール: ズーム / Ctrl+S: 保存 / Ctrl+F: 検索 / 右クリック: メニュー（テーブルの追加・行と列の編集）
       </div>
       {(message ?? errorMessage) && <div className="message">{message ?? errorMessage}</div>}
