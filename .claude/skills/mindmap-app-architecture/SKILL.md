@@ -57,7 +57,7 @@ src/
     useMindMap.ts          開いている 1 マップの履歴付き状態管理（Undo/Redo）
     useMapLibrary.ts       複数マップの一覧・切り替え・作成・削除と自動保存
   components/
-    MindMapEditor.tsx      エディタ本体（選択・編集・キーボード・パン/ズーム・ドラッグ・保存操作・右クリックメニューの項目）
+    MindMapEditor.tsx      エディタ本体（選択（複数選択を含む）・編集・キーボード・パン/ズーム・ドラッグ・保存操作・右クリックメニューの項目）
     NodeView.tsx           ノード1つの描画（テキスト / 編集用 textarea / テーブル / 折りたたみボタン）
     TableContent.tsx       テーブルノードの中身（セルの格子と、編集中のセルの textarea）
     ContextMenu.tsx        右クリックメニュー（表示専用。項目と処理は MindMapEditor が渡す）
@@ -84,6 +84,7 @@ src/
 - 実際のツリー変更は `src/model/mindmap.ts` の純粋関数に委譲する。変更がない場合は同じ参照を返す約束なので、reducer は参照比較で「変更なし」を判定して履歴に積まない。
 - 保存は行わない。`MindMapEditor` が `present` の変化を `useMapLibrary` の `reportChange` に通知する。
 - 選択中ノード・編集中テキスト・ズーム/パンなどの UI 状態は履歴に含めず、`MindMapEditor` のローカル state で持つ。
+- 複数ノードの削除・付け替え・ルートの座標移動は、`removeMany` / `moveMany` / `moveRoots` の 1 アクションにまとめて Undo を 1 回分にする（モデル側は `removeNodes` / `moveNodesTo` / `moveRoots`）。
 
 ### マップの一覧と保存（`src/hooks/useMapLibrary.ts`）
 
@@ -149,6 +150,8 @@ src/
 - キーボードショートカットは `window` の `keydown` で処理し、編集中（input にフォーカスがある間）・セル編集中・右クリックメニュー表示中は無効化する。IME 変換中（`isComposing`）の Enter は確定扱いにしない。
 - 右クリックは `.canvas` の `onContextMenu` で受け、`[data-node-id]` と `[data-row]`（セル）から対象を決めて `ContextMenu` を `position: fixed` で開く。ノードが無ければ余白のメニュー（`ContextMenuState` の `kind: 'canvas'`）として、右クリック位置をマップ座標に変換して持つ。メニューは window の pointerdown（キャプチャ）・Esc・resize で閉じる。
 - マップ内検索は `MindMapEditor` のローカル state（`SearchState`: 検索語・現在の位置・フォーカス用のキー）で持ち、履歴には含めない。一致するノードは `search.ts` の `findMatches` で毎回（`useMemo`）求め、`NodeView` / `TableContent` に検索語を渡して `HighlightedText` で一致部分を `mark.search-hit` にする。`mark` には padding を付けない（レイアウト計算上の幅とずれるため）。
+- 選択は `Selection`（`ids`: 選択中のノード全部、`anchor`: 基準のノード）のローカル state で持ち、履歴には含めない。`selectedIds` / `selected`（基準）は、消えたノードや折りたたみで隠れたノードを除いて毎回導出する（単一選択のときは従来どおり、ノードが消えたらルートを選択扱いにする）。`setSelectedId` は選択を 1 つ（または解除）に絞る関数で、`Ctrl`+クリック（macOS は `Cmd`+クリック）だけが `toggleSelection` で集合を増減する。折りたたみで隠れるノードは `toggleCollapse` のときに集合から外す（導出だけだと、展開したときに選択が復活するため）。
+- 複数ノードのドラッグは、押したノードが選択済みならその集合、そうでなければそのノード 1 つを `DragState.ids` に持つ。複数選択中の選択済みノードを押したときは選択を保ち、ドラッグせずに離したときだけ `collapseTo` のノード 1 つに絞る。ルートの座標移動の仮表示（`RootMoveVisual`）は絶対座標ではなく移動量（`dx` / `dy`）を持ち、`moveRoots` でレイアウトに反映する。削除・移動の対象は `removableNodeIds` / `movableNodeIds`（子孫を祖先にまとめ、メインのルートまたはルートを除く）で決める。
 - 検索結果へのジャンプ（`revealMatch`）は、選択・祖先の展開（`expandAncestors`、履歴に積む）・スクロールを同時に行う。スクロール先は、展開後のマップの `computeLayout` をその場で計算して求める（展開後のレイアウトを effect で待つと、effect 内の setState になり lint の `set-state-in-effect` に当たるため）。
 - `Ctrl+F` はキーボード処理の先頭で扱い、編集中や入力欄の中でも検索を開く。`Esc` は検索中なら検索を終え、そうでなければ選択を解除する。余白の pointerdown でも検索を終える。
 - テーブルのセル編集は `EditState` とは別の `CellEditState`（ノード ID・行・列・ドラフト）で持つ。セルのダブルクリックは既存のダブルクリック判定の中で `[data-row]` を見てセル編集に振り分ける。`Tab` で次のセルへ移ったあとに古い input の blur が届いても誤って確定しないよう、確定（`commitCellEdit`）はセル位置を照合してから行う。

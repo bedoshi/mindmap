@@ -175,6 +175,94 @@ export function nodeToSelectAfterRemove(map: MindMap, id: NodeId): NodeId | null
   return siblings[index - 1] ?? siblings[index + 1] ?? node.parentId
 }
 
+/**
+ * ids のうち、存在するノードで、ids に含まれる別のノードの子孫ではないものを、マップの表示順（深さ優先）で返す。
+ * 祖先と子孫の両方が選ばれているとき、子孫は祖先の操作にまとめて含まれるため除く
+ */
+export function topLevelNodeIds(map: MindMap, ids: readonly NodeId[]): NodeId[] {
+  const set = new Set(ids.filter((id) => map.nodes[id]))
+  const result: NodeId[] = []
+  for (const rootId of allRootIds(map)) {
+    const stack = [rootId]
+    while (stack.length > 0) {
+      const current = stack.pop()!
+      if (set.has(current)) {
+        // 子孫は含めない（祖先が選ばれているので、ここから先は辿らない）
+        result.push(current)
+        continue
+      }
+      const children = map.nodes[current]?.children ?? []
+      for (let i = children.length - 1; i >= 0; i--) stack.push(children[i])
+    }
+  }
+  return result
+}
+
+/** 削除の対象になるノード（メインのルートを除き、子孫は祖先にまとめる）を表示順で返す */
+export function removableNodeIds(map: MindMap, ids: readonly NodeId[]): NodeId[] {
+  return topLevelNodeIds(
+    map,
+    ids.filter((id) => id !== map.rootId),
+  )
+}
+
+/** 付け替え・並び替えの対象になるノード（ルートを除き、子孫は祖先にまとめる）を表示順で返す */
+export function movableNodeIds(map: MindMap, ids: readonly NodeId[]): NodeId[] {
+  return topLevelNodeIds(
+    map,
+    ids.filter((id) => map.nodes[id]?.parentId !== null),
+  )
+}
+
+/**
+ * ids のノードとその子孫をまとめて削除する。メインのルートは除く（他のノードは削除する）。
+ * 削除するものが無ければ同じ参照を返す
+ */
+export function removeNodes(map: MindMap, ids: readonly NodeId[]): MindMap {
+  return removableNodeIds(map, ids).reduce((current, id) => removeNode(current, id), map)
+}
+
+/**
+ * ids を削除した後に選択するノードを返す。anchorId（基準のノード）について、
+ * 直前（上）の兄弟 → 直後（下）の兄弟 → 親 の順に、削除されずに残るノードを探す。見つからなければメインのルート。
+ * anchorId が削除されないとき（メインのルートなど）は anchorId をそのまま返す
+ */
+export function nodeToSelectAfterRemoveNodes(
+  map: MindMap,
+  ids: readonly NodeId[],
+  anchorId: NodeId,
+): NodeId {
+  const anchor = map.nodes[anchorId]
+  if (!anchor) return map.rootId
+  const removed = new Set(removableNodeIds(map, ids).flatMap((id) => collectSubtree(map, id)))
+  if (!removed.has(anchorId)) return anchorId
+  if (anchor.parentId === null) return map.rootId
+  const siblings = map.nodes[anchor.parentId].children
+  const index = siblings.indexOf(anchorId)
+  const before = siblings
+    .slice(0, index)
+    .reverse()
+    .find((id) => !removed.has(id))
+  if (before) return before
+  const after = siblings.slice(index + 1).find((id) => !removed.has(id))
+  if (after) return after
+  let ancestor: NodeId | null = anchor.parentId
+  while (ancestor !== null && removed.has(ancestor)) ancestor = map.nodes[ancestor].parentId
+  return ancestor ?? map.rootId
+}
+
+/**
+ * 複数のルート（メイン・フローティング）の中心座標を、同じ量（dx, dy）だけ動かす。
+ * ルート以外は無視する。動かすものが無い・動かす量が 0 なら同じ参照を返す
+ */
+export function moveRoots(map: MindMap, ids: readonly NodeId[], dx: number, dy: number): MindMap {
+  return ids.reduce((current, id) => {
+    const node = current.nodes[id]
+    if (!node || node.parentId !== null) return current
+    return moveRoot(current, id, (node.x ?? 0) + dx, (node.y ?? 0) + dy)
+  }, map)
+}
+
 export function toggleCollapse(map: MindMap, id: NodeId): MindMap {
   const node = map.nodes[id]
   if (!node || node.children.length === 0) return map
@@ -253,6 +341,34 @@ export function moveNodeTo(
   const index = siblings.indexOf(targetId) + (position === 'after' ? 1 : 0)
   const targetSide = parent.parentId === null ? (target.side ?? 'right') : undefined
   return moveNode(map, id, parent.id, index, targetSide)
+}
+
+/**
+ * ids のノードを、targetId の前・後ろ（兄弟として）または子に、表示順のまま連続して移動する。
+ * ルートと、ids に含まれる別のノードの子孫は対象にしない（子孫は祖先と一緒に動く）。
+ * ドロップ先が移動するノード自身やその子孫のとき、移動するものが無いときは同じ参照を返す
+ */
+export function moveNodesTo(
+  map: MindMap,
+  ids: readonly NodeId[],
+  targetId: NodeId,
+  position: DropPosition,
+  side?: Side,
+): MindMap {
+  const target = map.nodes[targetId]
+  if (!target) return map
+  const movable = movableNodeIds(map, ids)
+  if (movable.length === 0) return map
+  if (movable.some((id) => isDescendant(map, id, targetId))) return map
+  // 後ろに置くときは、直前に置いたノードの後ろへ続けて置く（順序を保つため）。それ以外は同じ基準に対して順に置く
+  const chain = position === 'after' && target.parentId !== null
+  let anchor = targetId
+  let result = map
+  for (const id of movable) {
+    result = moveNodeTo(result, id, anchor, position, side)
+    if (chain) anchor = id
+  }
+  return result
 }
 
 // ---- テーブルノード ----
